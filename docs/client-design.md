@@ -1,6 +1,6 @@
 # Phase 2 client design
 
-**Proposal, 1 October 2026; interface direction chosen 2 October 2026; not implemented.** Implementation starts under the October 1 [gate revision](../PRD.md): once M2–M4 are accepted locally and the private H-0/H-1 deployment begins. Realtime and alerts remain deferred. The client labels every time as scheduled and shows unavailable live data as unavailable, never as an empty success.
+**Proposal, 1 October 2026; interface direction chosen 2 October 2026; visual direction chosen 11 November 2026; not implemented.** Implementation starts under the October 1 [gate revision](../PRD.md): once M2–M4 are accepted locally and the private H-0/H-1 deployment begins. Realtime and alerts remain deferred. The client labels every time as scheduled and shows unavailable live data as unavailable, never as an empty success.
 
 ## Interface direction (user, 2 October 2026)
 
@@ -44,6 +44,53 @@ From a saved place or a recent, navigation starts in two taps (place, Start), or
 - The root has `dir="rtl"`. Time ranges, leg strips, the comparison axis and progress run right to left; digits, times and line numbers sit in `<bdi>` with tabular figures. Directional icons mirror; mode icons do not.
 - Trains are named by destination and platform; buses by number and headsign.
 - Primary actions sit at the bottom of the sheet. At 360 × 640, after an option is tapped the chart and the start of its route are both visible, and navigation shows the step card and at least the next step without scrolling.
+
+## Visual direction (user, 11 November 2026)
+
+The user chose this look on the private canvas "OpenTransit UX Upgrade" (`https://claude.ai/artifact/F7pc3VsqUyEAuj6VKip5Kb`, row "Map as the interface, printed-map look", eight boards), after comparing six colour directions on a private options page (`https://claude.ai/artifact/9X19SWcFsX3JRZSZz8a3DX`). Both use sample data. The boards are static drawings, were not checked rendered by the session that drew them, and are not implementation evidence.
+
+- **Printed-map look, dark first.** The map is drawn like a printed network map: quiet streets, thick route lines with a pale outline, ringed stations. Dark is the default theme; light is kept.
+- **Lines take their operator's colour**, so the vehicle can be recognised on the street. A route that is not chosen keeps a faded version of its own colour.
+- **Every line badge carries a simple vehicle icon** (bus, train, light rail) beside its number or name. Train lines are also drawn with a dashed centre, so the vehicle type never depends on colour alone.
+- **Typeface: Arimo.** On the boards, times and line numbers use condensed signage numerals (Barlow Semi Condensed). The user chose Arimo and did not comment on the numerals.
+- **The main button is not white.** In dark mode it is a warm dark grey with light text.
+
+| Token | Dark | Light |
+| --- | --- | --- |
+| Map land / street | `#242321` / `#2f2d2a` | `#f2f2ee` / `#e2e1db` |
+| Map water / park | `#1c2b33` / `#262d22` | `#cfe0ea` / `#dbe6d3` |
+| Route outline | `#f4f1ea` | `#ffffff` |
+| Panel / selected row / hairline | `#1a1917` / `#2b2926` / `#383531` | `#ffffff` / `#f1f0ec` / `#dddbd4` |
+| Text / muted text | `#f4f1ea` / `#b0a99d` | `#1b1a17` / `#5a564e` |
+| Main button / its text | `#4d483f` / `#f4f1ea` | `#1b1a17` / `#ffffff` |
+
+### What the chosen boards show
+
+| # | Board | The map's job |
+| --- | --- | --- |
+| 1 | Home | Nearby stops and stations are pins that carry their next departure; a dashed ring marks a 5-minute walk |
+| 2 | Choose | Every option is drawn at once: the chosen one in colour with its line badges on the route, the others faded with their arrival time; tapping a line or its row chooses it |
+| 3 | Step | Tapping a step zooms the map to that leg; the stop pin says which side of the road and which direction |
+| 4 | Walking | The map follows the person; the stop pin carries the countdown; the panel shrinks to one answer |
+| 5 | On board | The travelled part turns grey and the map zooms in as the exit stop nears; the stop list stays vertical |
+| 6 | Bus didn't come | The choices (wait, or walk to another stop) are drawn from where the person stands |
+| 7 | Stop | Every line through a tapped stop fans out; a chosen line shows its whole route and direction |
+| 8 | Wide screen | The panel sits beside the map, and the chosen option's steps open in place |
+
+The user approved the boards as drawn ("I like this design now") but was not asked about each difference from the 2 October text. Three differences need a yes or no before S4–S5 are built; until then the 2 October sections above stand for behaviour and this section for appearance:
+
+1. Compare shows the options as rows with times and line badges, where the 2 October text has one compact chart on a shared time axis.
+2. On a phone, route details open as their own step, where the 2 October text shows them in place under the chart. The wide-screen board keeps them in place.
+3. Home is one search field, the saved places and the nearest stop's departures, where the 2 October text has floating From/To fields with chips and recents.
+
+### Open before building
+
+- **Operator colours are not verified.** The boards use example colours. Only Egged's green is checked ([Egged's own history](https://egged.co.il/Days-Article-4492-80-years-of-color.aspx)); the colours used for Dan, Metropoline, Israel Railways and the Red Line are placeholders. Build the table from the real vehicles and keep it current when an operator repaints.
+- **The API must name the operator and the vehicle type** on every leg and every departure. The departure items lack them today (see the API follow-ups below); journey legs were not checked.
+- **Fonts are served from our origin**, as the privacy rule below requires. Add Arimo and Barlow Semi Condensed to the [licence audit](licence-audit.md).
+- **Contrast is not measured.** Check text, badges and line colours against WCAG 2.2 AA in both themes, and each operator colour against both map backgrounds.
+- **The map needs its own MapLibre style** (quiet streets, few labels, Hebrew names). None exists yet.
+- **The design system artifact** named above still shows the teal palette and has not been updated.
 
 ## Constraints from the current API
 
@@ -115,7 +162,7 @@ Every slice has mocked Playwright/Vitest checks (MSW, no Docker) and `@real` che
 | S7 Stop, Trip, Nearby, Lines | Secondary screens | Paging without duplicates, cursor restart, empty vs unavailable, 404; real stop → trip |
 | S8 Serving and audit | API static mount, config, Dockerfile, its tests, real end-to-end suite | Off by default and absent from OpenAPI; cache and CSP headers; full real suite plus axe against Compose |
 
-Order: S0; then S1, S2, S3 and the backend half of S8 in parallel; S4–S6 once S1 and S2 exist; S7 after the core flows; S8 end-to-end last.
+Order: S0; then S1, S2, S3 and the backend half of S8 in parallel; S4–S6 once S1 and S2 exist; S7 after the core flows; S8 end-to-end last. The tokens in S0 and the map style in S3 follow the [visual direction](#visual-direction-user-11-november-2026).
 
 ## API follow-ups (M7, non-blocking)
 
@@ -123,7 +170,7 @@ Add response models to the non-journey endpoints. Unify the unavailable-alerts v
 
 ## Defaults pending user confirmation
 
-- Name "OpenTransit", with the teal palette from the playground as set out in the design system.
-- System fonts (no third-party fonts), drawn line icons with the option of switching to a licensed open set.
+- Name "OpenTransit". The teal palette from the playground was replaced on 11 November by the [visual direction](#visual-direction-user-11-november-2026).
+- Fonts and icons: decided on 11 November (Arimo served from our origin; a simple solid vehicle icon on every line). The icon set itself is still drawn by us, with the option of switching to a licensed open set.
 - OpenFreeMap vector tiles for the preview, moving to a self-hosted Protomaps Israel extract before public release. The tile host sees user IPs and viewports.
 - Mobile web first; native deferred.
