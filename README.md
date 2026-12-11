@@ -2,6 +2,12 @@
 
 **A fast, ad-free, open-source journey planner for Israeli public transport — built API-first.**
 
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+[![Python 3.14](https://img.shields.io/badge/python-3.14-3776AB.svg?logo=python&logoColor=white)](services/api/pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg?logo=fastapi&logoColor=white)](services/api/)
+[![Routing: MOTIS](https://img.shields.io/badge/routing-MOTIS%202.11-orange.svg)](https://github.com/motis-project/motis)
+[![Status: pre-release](https://img.shields.io/badge/status-pre--release-lightgrey.svg)](PROJECT_STATUS.md)
+
 <p align="center">
   <img src="docs/media/readme/en-dark-home.png" width="190" alt="Home: the stops near you drawn on the map as signs, with each line's next departure">
   <img src="docs/media/readme/en-dark-stop.png" width="190" alt="A stop: every line through it drawn out from the stop, with its next departures">
@@ -13,27 +19,32 @@ Buses, Israel Railways and light rail, with walking and transfers, planned from 
 Ministry of Transport's nationwide timetable and OpenStreetMap. No ads, no tracking,
 no account: just how to get from here to there.
 
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Python 3.14](https://img.shields.io/badge/python-3.14-3776AB.svg?logo=python&logoColor=white)](services/api/pyproject.toml)
-[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg?logo=fastapi&logoColor=white)](services/api/)
-[![Routing: MOTIS](https://img.shields.io/badge/routing-MOTIS%202.11-orange.svg)](https://github.com/motis-project/motis)
-[![Status: pre-release](https://img.shields.io/badge/status-pre--release-lightgrey.svg)](PROJECT_STATUS.md)
+OpenTransit is two things: a journey-planning API that turns the national timetable into
+fast, verifiable answers, and a Hebrew-first mobile app built on it.
 
-> **Status — October 2026:** the scheduled journey API works end to end on a local
-> machine against the real nationwide feed and has passed its local acceptance runs.
-> It is **not deployed** and there is no public endpoint or app yet. Times are
-> **scheduled** only; live arrivals and service alerts are deliberately deferred.
-> The live dashboard is [PROJECT_STATUS.md](PROJECT_STATUS.md).
+- **App:** a right-to-left mobile web client in React 19, TypeScript and MapLibre GL, with
+  its own design system, a printed-map look and motion on the map.
+- **API:** Python 3.14 and FastAPI over [MOTIS](https://github.com/motis-project/motis)
+  routing, SQLite FTS5 search and Photon address lookup.
+- **Data:** the full national feed (544,338 trips, 20.1 M stop times) built into immutable,
+  self-verifying feed generations, so every answer comes from one consistent timetable.
+- **Infrastructure:** a private preview on AWS ECS Fargate, rebuilt from the latest feed by a
+  scheduled cloud build host, with CI on GitHub Actions.
+
+> **Status — November 2026:** the scheduled journey API works end to end against the real
+> nationwide feed and has passed its acceptance runs. A private preview, with the web app at
+> `/app/`, has run on AWS since 31 October; there is **no public endpoint** yet. Times are
+> **scheduled** only; live arrivals and service alerts are deliberately deferred. The live
+> dashboard is [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
 
-## The web client
+## The app
 
-A Hebrew-first, right-to-left mobile web client built on the API: React, TypeScript and
-MapLibre GL, with its own design system, a printed-map look in dark and light themes, and
-motion on the map. It plans a trip, compares the options, walks you through it step by step,
-and treats stops and lines as first-class: every line through a stop, a line's whole route,
-the lines near you.
+Open it on a phone and ask "Where to?". It compares up to three options on one time axis,
+opens any of them leg by leg, and then walks you through the trip: what to do now, what comes
+next, and when to get off. Stops and lines are first-class too: the stops near you on the map,
+every line through a stop, and a line's whole route.
 
 <table>
   <tr>
@@ -54,9 +65,10 @@ the lines near you.
   <br><sub>Hebrew first, right to left, and a light theme.</sub>
 </p>
 
-Everything here runs on recorded and labelled synthetic fixtures with simulated positions,
-not a live timetable. The client's [README](apps/web/README.md) has the details, and
-[`apps/web/media/`](apps/web/media/README.md) records these pictures again.
+These pictures run on recorded and labelled synthetic fixtures with simulated positions,
+not a live timetable. The client's [README](apps/web/README.md) covers its structure and
+tests (Vitest, and Playwright end to end), and [`apps/web/media/`](apps/web/media/README.md)
+records the pictures again.
 
 ## Why
 
@@ -146,9 +158,10 @@ flowchart TB
   points of interest, queried concurrently.
 - **Activation.** New generations are probed before they serve traffic; switching
   and rollback keep in-flight requests on the generation they started with.
-- **Hosting (planned).** AWS ECS Fargate with API, MOTIS and Photon in one task and
-  the generation baked into a private image, within an 8 GiB serving budget. Drafts
-  live in [`deploy/aws/`](deploy/aws/README.md); nothing is deployed.
+- **Hosting.** AWS ECS Fargate with API, MOTIS and Photon in one task and the generation
+  baked into a private image. A private preview runs there, and a scheduled EC2 build host
+  rebuilds and publishes it when the feed changes. Runbooks live in
+  [`deploy/aws/`](deploy/aws/README.md); nothing is public.
 
 Deeper reading: [architecture overview](docs/architecture.md),
 [system design](docs/system-design.md), [data contracts](docs/data-contracts.md) and
@@ -204,7 +217,7 @@ apps/web/       Hebrew-first mobile web client (React, MapLibre GL), its e2e tes
 services/api/   FastAPI service and the `opentransit` CLI (builder, operator, demo),
                 tests, acceptance tools and recorded results
 poc/            Phase 0 feasibility experiments, test corpora, ADRs and evidence
-deploy/aws/     ECS Fargate, ECR and IAM drafts (validated locally, not deployed)
+deploy/aws/     ECS Fargate, ECR, IAM and build-host runbooks for the private preview
 tools/load/     k6 load-test scenarios
 docs/           Requirements, design, runbooks, policies and research notes
 compose.yaml    Local MOTIS + API stack for a prepared generation
@@ -217,8 +230,8 @@ PROJECT_STATUS.md   Live progress dashboard and handoff
 | Phase | Goal | State |
 | --- | --- | --- |
 | 0 | Prove the data and routing are good enough | Static data and routing proven; release terms pending |
-| 1 | Scheduled journey API | Built and accepted locally; operations, load testing and deployment next |
-| 2 | First mobile/web client | [Design proposal](docs/client-design.md) |
+| 1 | Scheduled journey API | Built and accepted; private preview on AWS; load testing and public deployment next |
+| 2 | First mobile/web client | Web preview client built; native app [designed](docs/client-design.md), not started |
 | 3 | Live arrivals and service alerts, then realtime-aware routing | Waiting on data access |
 | 4 | Reliability insights from historical delays | Offline groundwork from the [Open Bus archive](docs/research/open-bus.md) |
 | 5 | Public open-source product | Future |
