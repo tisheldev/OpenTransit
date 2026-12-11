@@ -2,6 +2,13 @@
 
 **A fast, ad-free, open-source journey planner for Israeli public transport — built API-first.**
 
+<p align="center">
+  <img src="docs/media/readme/en-dark-home.png" width="190" alt="Home: the stops near you drawn on the map as signs, with each line's next departure">
+  <img src="docs/media/readme/en-dark-stop.png" width="190" alt="A stop: every line through it drawn out from the stop, with its next departures">
+  <img src="docs/media/readme/en-dark-compare.png" width="190" alt="Compare: three trip options with their times and lines, all drawn on the map">
+  <img src="docs/media/readme/en-dark-navigate.png" width="190" alt="Navigate: what to do now and what comes next, with the whole trip as a checklist">
+</p>
+
 Buses, Israel Railways and light rail, with walking and transfers, planned from the
 Ministry of Transport's nationwide timetable and OpenStreetMap. No ads, no tracking,
 no account: just how to get from here to there.
@@ -19,6 +26,37 @@ no account: just how to get from here to there.
 > The live dashboard is [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
+
+## The web client
+
+A Hebrew-first, right-to-left mobile web client built on the API: React, TypeScript and
+MapLibre GL, with its own design system, a printed-map look in dark and light themes, and
+motion on the map. It plans a trip, compares the options, walks you through it step by step,
+and treats stops and lines as first-class: every line through a stop, a line's whole route,
+the lines near you.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/media/readme/stop-lines.gif" width="270" alt="Opening a stop: its lines draw out from the stop and their tags fade in; tapping a line shows its whole route"><br><sub><b>A stop.</b> Its lines draw out from the stop; tap one for its whole route.</sub></td>
+    <td align="center" width="50%"><img src="docs/media/readme/plan-trip.gif" width="270" alt="Choosing a trip option, opening its route details leg by leg, then starting navigation"><br><sub><b>Plan.</b> Pick an option, go through it leg by leg, start.</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/media/readme/stop-groups.gif" width="270" alt="Tapping a group of stops on the map: the map zooms in and the sheet lists the stops"><br><sub><b>Stops near you.</b> A tapped group zooms in and lists its stops.</sub></td>
+    <td align="center"><img src="docs/media/readme/navigate-sim.gif" width="270" alt="Navigation with simulated positions: the position moves along the trip and the steps advance"><br><sub><b>Navigate.</b> A simulated trip: the steps advance as you move.</sub></td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/media/readme/he-dark-home.png" width="160" alt="Home in Hebrew, right to left">
+  <img src="docs/media/readme/he-dark-stop.png" width="160" alt="A stop in Hebrew, right to left">
+  <img src="docs/media/readme/en-light-home.png" width="160" alt="Home in the light theme">
+  <img src="docs/media/readme/en-light-compare.png" width="160" alt="Compare in the light theme">
+  <br><sub>Hebrew first, right to left, and a light theme.</sub>
+</p>
+
+Everything here runs on recorded and labelled synthetic fixtures with simulated positions,
+not a live timetable. The client's [README](apps/web/README.md) has the details, and
+[`apps/web/media/`](apps/web/media/README.md) records these pictures again.
 
 ## Why
 
@@ -161,6 +199,8 @@ options, activation and rollback, and Windows notes.
 ## Repository layout
 
 ```text
+apps/web/       Hebrew-first mobile web client (React, MapLibre GL), its e2e tests
+                and the README media recorder
 services/api/   FastAPI service and the `opentransit` CLI (builder, operator, demo),
                 tests, acceptance tools and recorded results
 poc/            Phase 0 feasibility experiments, test corpora, ADRs and evidence

@@ -17,6 +17,7 @@
     "test": "vitest run",
     "test:tz": "node scripts/test-other-tz.mjs",
     "e2e": "playwright test",
+    "media:readme": "playwright test -c playwright.media.config.ts",
     "openapi:types": "openapi-typescript openapi/openapi.json --default-non-nullable=false -o src/api/generated/openapi.ts",
     "fixtures:record": "node scripts/record-fixtures.mjs"
   },
