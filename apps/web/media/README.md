@@ -35,11 +35,13 @@ The README shows GIFs. With ffmpeg, for each `clip-{name}` (start and end from i
 
 ```bash
 ffmpeg -ss <start> -to <end> -i clip-<name>.webm \
-  -vf "fps=15,scale=300:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
+  -vf "fps=10,scale=270:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
   -loop 0 <name>.gif
 ```
 
-Keep each GIF under about 3 MB, and delete the WebM and JSON files once the GIFs are in.
+Keep each GIF under about 3 MB. The navigation clip moves the whole map, so it gets the
+first 9 seconds only, at `fps=8` and `max_colors=80`. Delete the WebM and JSON files once
+the GIFs are in.
 
 ## What it shows
 
