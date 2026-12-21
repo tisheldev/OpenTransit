@@ -76,9 +76,13 @@ Hard container limits (MiB); the sum must stay at or below the task size:
 | photon (`-Xms256m -Xmx512m`) | 768 | 1024 | - |
 | api | 512 | 768 | 512 |
 | init (transient, root) | 192 | 256 | 128 |
-| verifier (transient) | 192 | 256 | 128 |
-| **sum / task size** | **2944 / 3072** | **3840 / 4096** | **2048 / 2048** |
-| unallocated | 128 | 256 | 0 |
+| verifier (transient) | 320 | 256 | 128 |
+| **sum / task size** | **3072 / 3072** | **3840 / 4096** | **2048 / 2048** |
+| unallocated | 0 | 256 | 0 |
+
+The recommended task gives the verifier the 128 MiB that was unallocated: at 192 MiB its page
+cache thrashed on the cold 2.6 GB reference after init (local one-core emulation, 21 December:
+verifier 189 s at 192 MiB against 133 s at 320 MiB; one sample each, not Fargate).
 
 ### Options against the 8 GiB aggregate ceiling
 
