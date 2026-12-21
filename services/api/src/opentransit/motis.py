@@ -79,17 +79,12 @@ class UnexpectedLiveDataError(ValueError):
     """The scheduled-only adapter received explicitly live-annotated data."""
 
 
-def geometry(value: dict | None) -> Geometry | None:
-    if value is not None and not isinstance(value, dict):
-        raise ValueError("Invalid geometry object")
-    if not value or not value.get("points"):
-        return None
-    precision = value.get("precision", 6)
-    if not isinstance(precision, int) or not 0 <= precision <= 7:
-        raise ValueError("Invalid geometry precision")
-    encoded = value["points"]
-    if not isinstance(encoded, str) or len(encoded) > 1_000_000:
-        raise ValueError("Invalid geometry length")
+# Whole points only: two varints of at most seven characters each (63..126), at least twice.
+_WELL_FORMED_POLYLINE = re.compile(r"(?:[_-~]{0,6}[?-^][_-~]{0,6}[?-^]){2,}")
+
+
+def _decode_checked(encoded: str, precision: int) -> list[list[float]]:
+    """The decoder that defines the result and every rejection of a bad polyline."""
     coordinates, accumulators, index = [], [0, 0], 0
     while index < len(encoded):
         for axis in range(2):
@@ -112,7 +107,59 @@ def geometry(value: dict | None) -> Geometry | None:
         coordinates.append([lon, lat])
     if len(coordinates) < 2:
         raise ValueError("LineString needs at least two positions")
-    return Geometry(coordinates=coordinates)
+    return coordinates
+
+
+def _decode(encoded: str, precision: int) -> list[list[float]]:
+    """``_decode_checked`` for a well-formed polyline, in one pass over its bytes.
+
+    The same integer accumulators are divided once by the same integer ``10**precision``, so
+    every float is the one ``_decode_checked`` computes. Anything it would reject, or that
+    this loop does not handle (a malformed string, a point outside the valid range), is
+    handed to it unchanged, so rejections stay exactly its own.
+    """
+    if not _WELL_FORMED_POLYLINE.fullmatch(encoded):
+        return _decode_checked(encoded, precision)
+    scale = 10**precision
+    # Division by a positive integer is monotonic and +-90*scale / scale is exact, so the
+    # integer bounds hold exactly when the float bounds of _decode_checked hold.
+    lat_limit, lon_limit = 90 * scale, 180 * scale
+    coordinates = []
+    append = coordinates.append
+    lat = lon = result = shift = 0
+    at_latitude = True
+    for byte in encoded.encode("ascii"):
+        if byte >= 95:  # Continuation: the low five bits of (byte - 63).
+            result |= (byte - 95) << shift
+            shift += 5
+            continue
+        result |= (byte - 63) << shift
+        delta = ~(result >> 1) if result & 1 else result >> 1
+        result = shift = 0
+        if at_latitude:
+            lat += delta
+            at_latitude = False
+            continue
+        lon += delta
+        at_latitude = True
+        if not (-lat_limit <= lat <= lat_limit and -lon_limit <= lon <= lon_limit):
+            return _decode_checked(encoded, precision)
+        append([lon / scale, lat / scale])
+    return coordinates
+
+
+def geometry(value: dict | None) -> Geometry | None:
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("Invalid geometry object")
+    if not value or not value.get("points"):
+        return None
+    precision = value.get("precision", 6)
+    if not isinstance(precision, int) or not 0 <= precision <= 7:
+        raise ValueError("Invalid geometry precision")
+    encoded = value["points"]
+    if not isinstance(encoded, str) or len(encoded) > 1_000_000:
+        raise ValueError("Invalid geometry length")
+    return Geometry(coordinates=_decode(encoded, precision))
 
 
 def location(value: dict) -> Location:
