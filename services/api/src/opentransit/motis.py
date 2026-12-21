@@ -1,11 +1,13 @@
 """Pinned MOTIS v2.11.2 /api/v6 adapter; full engine identities are preserved."""
 
 import hashlib
+import importlib.util
 import json
 import math
 import re
 import sqlite3
 import struct
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -55,6 +57,14 @@ MODE_MAP = {
     "WALK": "walk",
 }
 RANKING_POLICY = "motis-v2.11.2-feasible-engine-order-v1"
+
+# httpcore asks whether sniffio is installed by importing it, for every lock, event and
+# connection it makes: six times per engine call, since MOTIS closes each connection. A
+# failed import is not remembered, so each attempt searches the whole import path again
+# (0.4 ms of CPU per call in the image). Where sniffio is absent, record that once: the
+# imports then fail at once with the same ImportError.
+if "sniffio" not in sys.modules and importlib.util.find_spec("sniffio") is None:
+    sys.modules["sniffio"] = None
 # Asked for a compressed body the engine gzips it and the client inflates it, on one shared
 # CPU over loopback. The decoded body is the same either way.
 _UNCOMPRESSED = {"Accept-Encoding": "identity"}

@@ -57,3 +57,25 @@ def test_real_engine_bodies_parse_identically():
     for path in FIXTURES:
         response = httpx.Response(200, content=path.read_bytes())
         assert outcome(_plan_body, response) == outcome(response.json), path.name
+
+
+def test_absent_sniffio_is_remembered_and_an_installed_one_is_left_alone():
+    import asyncio
+    import importlib.metadata
+    import sys
+
+    from httpcore._synchronization import current_async_library
+
+    try:
+        importlib.metadata.distribution("sniffio")
+    except importlib.metadata.PackageNotFoundError:
+        assert sys.modules["sniffio"] is None
+        with pytest.raises(ModuleNotFoundError):
+            import sniffio  # noqa: F401
+    else:
+        import sniffio  # noqa: F401
+
+    async def library():
+        return current_async_library()
+
+    assert asyncio.run(library()) == "asyncio"
