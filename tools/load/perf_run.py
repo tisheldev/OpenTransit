@@ -218,6 +218,7 @@ class Runner:
             spec = {
                 "mode": "closed", "label": f"service/{name}", "users": 1, "passes": 2,
                 "count": count, "classes": gen_classes({name: value}), "seed": self.args.seed,
+                "probes": {},  # no health checks here: their CPU would be charged per request
             }  # fmt: skip
             result = self.generate(
                 spec, timeout=count * 2 * self.args.timeout + 120, join=True
@@ -361,12 +362,13 @@ def quantiles(values: list[float]) -> dict:
 
 
 def spread(values: list[float]) -> dict:
+    aligned = [round(value, 3) if value is not None else None for value in values]
     values = [value for value in values if value is not None]
     if not values:
-        return {"n": 0}
+        return {"n": 0, "byRepetition": aligned}
     median = statistics.median(values)
     return {
-        "n": len(values), "values": [round(value, 3) for value in values],
+        "n": len(values), "byRepetition": aligned,
         "median": round(median, 3), "min": round(min(values), 3), "max": round(max(values), 3),
         "spreadPct": round((max(values) - min(values)) / median * 100, 1) if median else None,
     }  # fmt: skip
@@ -384,9 +386,23 @@ def summarize(evidence: dict) -> dict:
             ladders.setdefault(f"class:{name}", []).append(result)
     out["maxSustainableRps"] = {}
     for name, results in ladders.items():
-        item = spread([result["maxSustainableRps"] for result in results])
-        item["allValid"] = all(result["valid"] for result in results)
-        item["allResolved"] = all(result["bracketResolved"] for result in results)
+        # A ladder whose bracket is not established (the generator could not drive the first
+        # failing step, or the step limit or ceiling ended it) gives a bound, not a value:
+        # it is left out of the statistics and counted.
+        usable = [result["valid"] and result["bracketResolved"] for result in results]
+        item = spread(
+            [
+                result["maxSustainableRps"] if ok else None
+                for result, ok in zip(results, usable)
+            ]
+        )
+        item["excludedRepetitions"] = [
+            {
+                "rep": index + 1, "maxSustainableRps": result["maxSustainableRps"],
+                "valid": result["valid"], "bracketResolved": result["bracketResolved"],
+            }
+            for index, (result, ok) in enumerate(zip(results, usable)) if not ok
+        ]  # fmt: skip
         item["highestRateInService"] = spread(
             [result["loadBalancer"]["highestRateInService"] for result in results]
         )
@@ -438,6 +454,13 @@ def summarize(evidence: dict) -> dict:
         name: {key: spread(values) for key, values in bucket.items()}
         for name, bucket in service.items()
     }
+    out["fixedRate"] = {}
+    for rep in reps:
+        for kind in ("soak", "overload"):
+            for name, result in rep["phases"].get(kind, {}).items():
+                out["fixedRate"][f"rep{rep['rep']} {kind} {name}"] = fixed_summary(
+                    result
+                )
     out["apiReadySeconds"] = spread([rep["restart"].get("apiReadyS") for rep in reps])
     out["calibration"] = {
         "pythonLoopMsMin": spread(
@@ -461,6 +484,51 @@ def summarize(evidence: dict) -> dict:
         "(perf_compare.py marks it). Ladder maxima are also quantised by --resolution."
     )
     return out
+
+
+def fixed_summary(result: dict) -> dict:
+    """The headline facts of one fixed-rate run (soak, overload, recovery)."""
+    overall, probes = result["overall"], result.get("probes", {})
+    groups = (result.get("resources") or {}).get("groups", {})
+    slices = result.get("slices") or []
+    fields = (
+        ("start", "memStartBytes"), ("end", "memEndBytes"), ("phasePeak", "memPhasePeakBytes"),
+        ("anonStart", "anonStartBytes"), ("anonEnd", "anonEndBytes"),
+    )  # fmt: skip
+    readyz = probes.get("readyz", {})
+    return {
+        "offeredRps": result["offeredRps"],
+        "achievedRps": overall["achievedRps"],
+        "statuses": overall["statuses"],
+        "errorRate": overall["errorRate"],
+        "latencyMs": {
+            k: overall["latencyMs"].get(k) for k in ("p50", "p95", "p99", "max")
+        },
+        "readyz": {
+            "count": readyz.get("count"),
+            "failures": readyz.get("failures"),
+            "maxConsecutiveFailures": readyz.get("maxConsecutiveFailures"),
+            "wouldBeTakenOutOfService": readyz.get("wouldBeTakenOutOfService"),
+            "maxMs": readyz.get("ms", {}).get("max"),
+        },
+        "healthzMaxMs": probes.get("healthz", {}).get("ms", {}).get("max"),
+        "cpuShare": {name: values.get("cpuShare") for name, values in groups.items()},
+        "throttledMs": {
+            name: values.get("throttledMs") for name, values in groups.items()
+        },
+        "memoryMiB": {
+            name: {
+                key: round(values[field] / 2**20, 1)
+                if values.get(field) is not None
+                else None
+                for key, field in fields
+            }
+            for name, values in groups.items()
+        },
+        "p95BySlice": [row.get("p95") for row in slices],
+        "errorsBySlice": [row.get("errors") for row in slices],
+        "generatorValid": result["generator"]["valid"],
+    }
 
 
 def harness_info() -> dict:
@@ -643,11 +711,14 @@ def main() -> int:
                            for key, value in vars(args).items()},
             "slo": None, "stackAtStart": state, "corpus": corpus_info(corpus, mixes),
             "generatorSelfTest": selftest, "interleavedWith": [s["label"] for s in sides],
+            "session": stamp,
             "reps": [],
         }  # fmt: skip
 
     for rep in range(1, args.reps + 1):
-        for side in sides:
+        # A,B then B,A then A,B ...: whichever source goes first meets colder engines, so
+        # the order alternates; requests and seed are the same for both within a repetition.
+        for side in sides if rep % 2 else sides[::-1]:
             say(f"=== {side['label']} repetition {rep}/{args.reps}")
             state = perf_stack.api_swap(
                 args.stack, side["src"], verify=args.startup_sequence and rep == 1
@@ -698,6 +769,10 @@ def main() -> int:
             primary = done.get("ladder", {}).get(mixes[0]["name"]) if mixes else None
             peak = primary["maxSustainableRps"] if primary else 0
             if peak > 0 and once:
+                done["fixedRateBasis"] = {
+                    "mix": mixes[0]["name"], "maxSustainableRps": peak,
+                    "ladderUsable": primary["valid"] and primary["bracketResolved"],
+                }  # fmt: skip
                 classes = mixes[0]["classes"]
                 if "soak" in phases:
                     done["soak"] = {

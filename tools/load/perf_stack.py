@@ -559,6 +559,7 @@ def stack_up(cfg: dict, state_dir: Path = STATE_DIR) -> dict:
         "config": cfg,
         "names": n,
         "source": source,
+        "builtImages": [source["image"]],
         "startup": timings
         | {
             "note": "task start order on the pinned CPU(s); data already on disk; pinned clock"
@@ -611,6 +612,7 @@ def api_swap(
         timings["verifierS"] = run_verifier(cfg, source["image"])
     timings["apiReadyS"] = start_api(cfg, source["image"])
     state["config"], state["source"] = cfg, source
+    state["builtImages"] = sorted({*state.get("builtImages", []), source["image"]})
     state["restart"] = timings | {"note": "API replaced on warm engines"}
     state["cgroups"]["groups"] = cgroup_paths(stack)
     state["importCost"] = import_cost(stack)
@@ -627,15 +629,10 @@ def stack_down(
     if volumes:
         for key in ("photon_volume", "run_volume", "opt_volume"):
             docker("volume", "rm", n[key], check=False)
-    if images:
-        listing = docker(
-            "images",
-            "--filter",
-            "label=ot-perf-harness=src",
-            "--format",
-            "{{.Repository}}:{{.Tag}}",
-        ).stdout.split()
-        for tag in listing:
+    if images and state_path(stack, state_dir).is_file():
+        # Only the per-source images this stack built (another stack may share one: docker
+        # refuses to remove an image a container still uses, which is the wanted outcome).
+        for tag in load_state(stack, state_dir).get("builtImages", []):
             docker("rmi", tag, check=False)
     state_path(stack, state_dir).unlink(missing_ok=True)
 

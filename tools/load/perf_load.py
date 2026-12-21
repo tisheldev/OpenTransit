@@ -87,7 +87,7 @@ ERROR_NAMES = {
     ERR_QUEUE: "queueTimeout",
 }
 USER_RATES = {"low": 0.017, "central": 0.0708, "high": 0.171}
-IDLE_CLOSE_SECONDS = 30.0  # below every server keep-alive timeout, so no reuse race
+IDLE_CLOSE_SECONDS = 3.0  # below uvicorn's 5 s keep-alive timeout: no stale-reuse race
 now = (
     time.monotonic
 )  # system-wide on Linux and Windows: shared by all generator processes
@@ -322,12 +322,12 @@ class Conn(asyncio.Protocol):
             return
         pool = self.pool
         pool.active.discard(self)
-        nbytes = len(self.buf)
+        nbytes, rid = len(self.buf), self.rid  # release() may reuse this connection now
         if status > 0 and self.keep and not self.closed and len(self.buf) == self.need:
             pool.release(self)
         elif self.transport is not None and not self.closed:
             self.transport.abort()
-        pool.engine.request_done(flight, status, nbytes, self.rid)
+        pool.engine.request_done(flight, status, nbytes, rid)
 
     def connection_lost(self, exc):
         if self.closed:
@@ -520,7 +520,9 @@ class Engine:
             finished.set_result(None)
         sweeper = loop.create_task(self._sweep())
         await finished
-        limit = now() + timeout + 2
+        # A flight may wait ``timeout`` for a connection and then ``timeout`` per stage.
+        stages = max((len(item) for items in self.catalog for item in items), default=1)
+        limit = now() + (1 + stages) * timeout + 1
         while self.in_flight and now() < limit:
             self.done_event.clear()
             try:
@@ -528,7 +530,19 @@ class Engine:
             except TimeoutError:
                 pass
         sweeper.cancel()
+        self.abandon()
         return self.records
+
+    def abandon(self):
+        """Count what is still open as timed out (never silently dropped) and close it."""
+        for pool in self.pools:
+            for conn in list(pool.active):
+                conn.expire()
+                if conn.transport is not None and not conn.closed:
+                    conn.transport.abort()
+            while pool.waiting:
+                flight, _, _ = pool.waiting.popleft()
+                self.request_done(flight, ERR_QUEUE, 0, None)
 
     # closed loop -----------------------------------------------------------------------
     def _next_closed(self, user):
@@ -650,7 +664,8 @@ class Cgroups:
         if self.v2:
             base = root / relative
             cpu = self._table(base / "cpu.stat")
-            out["cpuNs"] = cpu.get("usage_usec", 0) * 1000
+            usage = cpu.get("usage_usec")
+            out["cpuNs"] = usage * 1000 if usage is not None else None
             out["throttledNs"] = cpu.get("throttled_usec", 0) * 1000
             out["nrThrottled"] = cpu.get("nr_throttled", 0)
             out["memBytes"] = self._int(base / "memory.current")
@@ -660,7 +675,7 @@ class Cgroups:
                 out["anonBytes"], out["fileBytes"] = stat.get("anon"), stat.get("file")
                 out["inactiveFileBytes"] = stat.get("inactive_file")
         else:
-            out["cpuNs"] = self._int(root / "cpuacct" / relative / "cpuacct.usage") or 0
+            out["cpuNs"] = self._int(root / "cpuacct" / relative / "cpuacct.usage")
             cpu = self._table(root / "cpu" / relative / "cpu.stat")
             out["throttledNs"] = cpu.get("throttled_time", 0)
             out["nrThrottled"] = cpu.get("nr_throttled", 0)
@@ -720,9 +735,13 @@ class Cgroups:
 
     def delta(self, before: dict, after: dict, requests: int) -> dict:
         seconds = after["t"] - before["t"]
-        groups = {}
+        groups, missing = {}, []
         for name in self.groups:
             a, b = before["groups"][name], after["groups"][name]
+            if a["cpuNs"] is None or b["cpuNs"] is None or b["cpuNs"] < a["cpuNs"]:
+                # Unreadable or restarted cgroup: say so instead of reporting zero CPU.
+                missing.append(name)
+                continue
             cpu_ms = (b["cpuNs"] - a["cpuNs"]) / 1e6
             groups[name] = {
                 "cpuMs": round(cpu_ms, 1),
@@ -734,14 +753,14 @@ class Cgroups:
                 "nrThrottled": b["nrThrottled"] - a["nrThrottled"],
                 "memStartBytes": a.get("memBytes"),
                 "memEndBytes": b.get("memBytes"),
-                "memPeakBytes": b.get("memPeakBytes"),
+                "memLifetimePeakBytes": b.get("memPeakBytes"),  # since container start
                 "anonStartBytes": a.get("anonBytes"),
                 "anonEndBytes": b.get("anonBytes"),
                 "fileEndBytes": b.get("fileBytes"),
                 "workingSetEndBytes": b.get("workingSetBytes"),
                 "swapEndBytes": b.get("swapBytes"),
             }
-        out = {"windowSeconds": round(seconds, 3), "groups": groups}
+        out = {"windowSeconds": round(seconds, 3), "groups": groups, "missing": missing}
         if before["cpus"] and after["cpus"]:
             busy = sum(
                 after["cpus"][c]["busyMs"] - before["cpus"][c]["busyMs"]
@@ -1046,6 +1065,7 @@ class Session:
                 daemon=True,
             )
             process.start()
+            theirs.close()  # so a worker that dies before "ready" gives EOF, not a hang
             self.workers.append((process, ours))
         if len(allowed) > count and hasattr(os, "sched_setaffinity"):
             os.sched_setaffinity(
@@ -1164,6 +1184,15 @@ class Session:
             **summarize(self.names, measured, duration, rates, wraps,
                         (spec.get("slo") or {}).get("groups")),
         }  # fmt: skip
+        # Throughput: answers that arrived inside the window, whenever they were scheduled
+        # (``achievedRps`` counts the requests scheduled in the window that were answered,
+        # however late, so under overload it overstates what the server delivered).
+        end = warmup + duration
+        result["overall"]["completedRps"] = round(
+            sum(1 for r in records if 200 <= r[6] < 400 and warmup <= r[2] + r[4] < end)
+            / duration,
+            3,
+        )
         slice_s = float(spec.get("sliceS", 0))
         if (
             slice_s > 0
@@ -1185,6 +1214,15 @@ class Session:
             completed = sum(1 for row in measured if row[6] > 0)
             result["resources"] = self.cgroups.delta(before, after, completed)
             result["resources"]["timeline"] = self._timeline(t0)
+            for name, values in result["resources"]["groups"].items():
+                seen = [
+                    sample["groups"][name].get("memBytes")
+                    for sample in [before, *self.timeline, after]
+                    if before["t"] <= sample["t"] <= after["t"]
+                ]
+                values["memPhasePeakBytes"] = max(
+                    (value for value in seen if value is not None), default=None
+                )  # highest sample in this window (sampled, so a lower bound)
         result["probes"] = self.probes.summary(t0 + warmup, t0 + warmup + duration, t0)
         self._write_raw(label, records, warmup)
         return result
@@ -1195,7 +1233,9 @@ class Session:
             row = {"t": round(sample["t"] - t0, 2)}
             for name, values in sample["groups"].items():
                 row[name] = {
-                    "cpuMs": round(values["cpuNs"] / 1e6, 1),
+                    "cpuMs": round(values["cpuNs"] / 1e6, 1)
+                    if values["cpuNs"] is not None
+                    else None,
                     "memBytes": values.get("memBytes"),
                     "anonBytes": values.get("anonBytes"),
                 }
@@ -1392,6 +1432,9 @@ class Session:
             t0 = now() + 0.3
             pipe = self.workers[0][1]
             pipe.send(("closed", t0, items, users, len(items), duration))
+            await asyncio.sleep(
+                max(0.0, t0 - now())
+            )  # the CPU window starts with the load
             before = self.cgroups.snapshot() if self.cgroups.enabled else None
             _, records, _ = await asyncio.get_running_loop().run_in_executor(
                 None, pipe.recv
