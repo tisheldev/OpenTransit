@@ -12,7 +12,7 @@ import unicodedata
 import weakref
 from array import array
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -318,12 +318,13 @@ def _locality_name_forms(name: str) -> list[str]:
 # match (up to all 35,000 stops). Both steps are precomputed or bounded instead.
 _SHORT_QUERY_MAX_CHARS = 2
 _WORD_START = re.compile(r"(?<!\S)\S{1,2}")
-# Per-label separator of the substring blob; normalized labels never contain it
-# (normalization splits on whitespace and rejoins with single spaces).
+# Label separator of the per-pass text blob; normalized labels and queries never contain
+# it (normalization splits on whitespace and rejoins with single spaces).
 _LABEL_SEPARATOR = "\n"
 # Level-4 (substring) row lists computed on demand and kept for repeats.
 _SUPERSET_MEMO_ENTRIES = 64
 _FAR_PENALTY = 2
+_NO_ROWS = array("I")
 
 
 def _is_short_query(query: str) -> bool:
@@ -331,20 +332,26 @@ def _is_short_query(query: str) -> bool:
     return 0 < len(query) <= _SHORT_QUERY_MAX_CHARS and not any(c.isspace() for c in query)
 
 
-class _ShortQueryScores:
-    """Exact ``_score_normalized`` results for every one- and two-character query.
+class _PassIndex:
+    """Text tables of one scoring pass (literal labels and codes, or folded labels).
 
-    For a single token of at most two characters the scorer is five string predicates
-    over a row's labels: the stop code equals the query (0), a label equals it (1), a
-    label starts with it (2), a word of a label starts with it (3), or it occurs inside
-    a label or the code (4). Levels 0-3 depend only on the leading one or two characters
-    of a label or word, so one pass over the labels records the rows of every such
-    string; they are built with the index. Level 4 is the superset (every row containing
-    the string anywhere): it would be the bulk of the memory and build time, and most
-    queries never need it, so it is found on demand with a substring scan of one blob
-    and kept for repeats. Rows come out in ascending order per level; a row listed at a
-    better level scores that level. ``ascii_only`` limits the keys to ASCII strings (the
-    transliteration-folded pass is only queried by Latin text).
+    Short queries: for a single token of at most two characters the scorer is five
+    string predicates over a row's labels: the stop code equals the query (0), a label
+    equals it (1), a label starts with it (2), a word of a label starts with it (3), or
+    it occurs inside a label or the code (4). Levels 0-3 depend only on the leading one
+    or two characters of a label or word, so one pass over the labels records the rows
+    of every such string; they are built with the index. Level 4 is the superset (every
+    row containing the string anywhere): it would be the bulk of the memory and build
+    time, and most queries never need it, so it is found on demand with a substring scan
+    of one blob and kept for repeats. Rows come out in ascending order per level; a row
+    listed at a better level scores that level. ``ascii_only`` limits the keys to ASCII
+    strings (the transliteration-folded pass is only queried by Latin text).
+
+    Any query: the blob holds every label once, each followed by the separator, and row
+    ``r`` owns ``blob[starts[r]:starts[r + 1] + 1]`` (its labels with the separator before
+    each and after the last). ``score_rows`` scores rows from it exactly as
+    ``_score_normalized`` would from the row's label list, without building strings, and
+    the level-3 tables bound the rows a multi-token query can match.
     """
 
     def __init__(
@@ -353,6 +360,7 @@ class _ShortQueryScores:
         levels: tuple[dict[str, array], ...] = tuple({} for _ in range(4))
         code_rows: dict[str, array] = {}
         starts = array("I")
+        # Position of the separator that opens the next row's block.
         offset = 0
         for row_index, row_labels in enumerate(labels):
             starts.append(offset)
@@ -388,10 +396,14 @@ class _ShortQueryScores:
                         if rows is None:
                             code_rows[key] = rows = array("I")
                         rows.append(row_index)
+        # Sentinel: the blob's final separator closes the last row's block.
+        starts.append(offset)
         self._levels = levels
         self._code_rows = code_rows
         self._starts = starts
-        self._blob = _LABEL_SEPARATOR.join(label for row_labels in labels for label in row_labels)
+        self._blob = _LABEL_SEPARATOR + "".join(
+            label + _LABEL_SEPARATOR for row_labels in labels for label in row_labels
+        )
         self._memo: dict[str, array] = {}
         self._memo_lock = threading.Lock()
 
@@ -417,14 +429,13 @@ class _ShortQueryScores:
         blob, starts = self._blob, self._starts
         rows = array("I")
         find = blob.find
-        end = len(blob)
         position = find(query)
         while position != -1:
+            # The query holds no separator, so the hit lies inside one label of this row.
             row = bisect_right(starts, position) - 1
             rows.append(row)
-            # One hit is enough for this row: continue at the next row's first label.
-            following = starts[row + 1] if row + 1 < len(starts) else end
-            position = find(query, max(following, position + 1))
+            # One hit is enough for this row: continue at the next row's block.
+            position = find(query, max(starts[row + 1], position + 1))
         code_rows = self._code_rows.get(query)
         if code_rows is not None:
             rows = array("I", sorted(set(rows).union(code_rows)))
@@ -445,6 +456,72 @@ class _ShortQueryScores:
             if rows is not None:
                 scored.update(dict.fromkeys(rows, score))
         return scored
+
+    def word_rows(self, token: str) -> array:
+        """Ascending rows with a label word starting with ``token[:2]``; empty if none.
+
+        A superset of the rows with a word starting with ``token`` (any length).
+        """
+        return self._levels[3].get(token[:_SHORT_QUERY_MAX_CHARS], _NO_ROWS)
+
+    def score_rows(
+        self,
+        query: str,
+        rows: Iterable[int],
+        labels: list[list[str]],
+        codes: list[str] | None,
+    ) -> Iterator[tuple[int, int]]:
+        """(row, score) for each row the scorer accepts, in the order of ``rows``.
+
+        Exactly ``_score_normalized(query, labels[row], codes[row] or "")``. ``labels``
+        are this pass's labels; a label holds no separator, no leading or trailing space
+        and single spaces between words, and so does a normalized query. Row ``r``'s block
+        is its labels, each preceded and followed by the separator, so within it: a label
+        equals the query (level 1, tested on the list), starts with it (2) iff
+        separator + query occurs, a word starts with a token iff space or separator +
+        token occurs (3; for several tokens the one label holding all of them is then
+        checked word by word), and the query occurs inside a label (4) iff it occurs at
+        all, since it holds no separator to straddle two labels.
+        """
+        tokens = query.split()
+        if " ".join(tokens) != query or not tokens or _LABEL_SEPARATOR in query:
+            # Never produced by normalization; keep the plain scorer for exactness.
+            for row in rows:
+                score = _score_normalized(query, labels[row], codes[row] if codes else "")
+                if score is not None:
+                    yield row, score
+            return
+        find = self._blob.find
+        starts = self._starts
+        head = _LABEL_SEPARATOR + query
+        spaced = [" " + token for token in tokens]
+        single = len(tokens) == 1
+        for row in rows:
+            code = codes[row] if codes is not None else ""
+            if code and query == code:
+                yield row, 0
+                continue
+            row_labels = labels[row]
+            if query in row_labels:
+                yield row, 1
+                continue
+            low, high = starts[row], starts[row + 1] + 1
+            if find(head, low, high) >= 0:
+                yield row, 2
+                continue
+            if single:
+                # Level 2 failed, so no label starts with the token: only a space can
+                # open a word that starts with it.
+                if find(spaced[0], low, high) >= 0:
+                    yield row, 3
+                    continue
+            elif all(find(token, low, high) >= 0 for token in tokens) and any(
+                all(needle in " " + label for needle in spaced) for label in row_labels
+            ):
+                yield row, 3
+                continue
+            if find(query, low, high) >= 0 or (code and query in code):
+                yield row, 4
 
 
 class _SearchIndex:
@@ -551,12 +628,14 @@ class _SearchIndex:
             [(index, key) for index, keys in enumerate(self.compact) for key in keys],
         )
         # One- and two-character queries are answered from these maps instead of scoring
-        # every row. Setting both to None restores exhaustive scoring (tests use that as
-        # the reference); the literal pass also scores the stop code, the folded pass not.
-        self.short_literal: _ShortQueryScores | None = _ShortQueryScores(self.labels, self.codes)
-        self.short_folded: _ShortQueryScores | None = _ShortQueryScores(
-            self.folded, None, ascii_only=True
-        )
+        # every row, other queries are scored from their blobs over fewer candidate rows,
+        # and ranking keeps only the rows that decide the returned page. Setting both to
+        # None restores exhaustive scoring and ranking (tests use that as the reference);
+        # the literal pass also scores the stop code, the folded pass not.
+        self.short_literal: _PassIndex | None = _PassIndex(self.labels, self.codes)
+        self.short_folded: _PassIndex | None = _PassIndex(self.folded, None, ascii_only=True)
+        # Rows whose code holds a space: the only codes a multi-token query can match.
+        self.spaced_code_rows = [index for index, code in enumerate(self.codes) if " " in code]
         self._index_row_statics()
         # Complete results of this generation only; released with the index.
         self.results = ResultCache(STOP_RESULT_CACHE_ENTRIES)
@@ -711,6 +790,15 @@ class _SearchIndex:
         return self._exhaustive_scores(query, folded=folded)
 
     def _exhaustive_scores(self, query: str, *, folded: bool) -> Iterable[tuple[int, int]]:
+        texts = self.short_folded if folded else self.short_literal
+        if texts is not None:
+            labels, codes = (self.folded, None) if folded else (self.labels, self.codes)
+            rows = self._candidate_rows(query, self.matching_rows(query), texts, folded=folded)
+            return texts.score_rows(query, rows, labels, codes)
+        return self._reference_scores(query, folded=folded)
+
+    def _reference_scores(self, query: str, *, folded: bool) -> Iterator[tuple[int, int]]:
+        """The original scorer over every ``matching_rows`` row (the exactness reference)."""
         for row_index in self.matching_rows(query):
             if folded:
                 score = _score_normalized(query, self.folded[row_index], "")
@@ -718,6 +806,33 @@ class _SearchIndex:
                 score = _score_normalized(query, self.labels[row_index], self.codes[row_index])
             if score is not None:
                 yield row_index, score
+
+    def _candidate_rows(
+        self, query: str, rows: list[int], texts: _PassIndex, *, folded: bool
+    ) -> list[int]:
+        """``rows`` without those that cannot score for a multi-token query (ascending).
+
+        Every match of a multi-token query has every token after the first opening a
+        word of one label: a label that equals, starts with or contains the query has a
+        space before each later token, and level 3 has every token opening a word. So a
+        row outside ``word_rows`` of any later token can only match through its code,
+        and a code the query equals or occurs in holds a space. Before this, a query
+        whose tokens are all shorter than a trigram scored every stop (400-800 ms).
+        """
+        tokens = query.split()
+        if len(tokens) < 2:
+            return rows
+        possible: set[int] | None = None
+        for token in tokens[1:]:
+            found = texts.word_rows(token)
+            possible = set(found) if possible is None else possible.intersection(found)
+            if not possible:
+                break
+        if not folded:
+            possible.update(row for row in self.spaced_code_rows if query in self.codes[row])
+        if len(rows) == len(self.rows):
+            return sorted(possible)
+        return sorted(possible.intersection(rows))
 
     def _score_sources(self, query: str) -> dict[float, list[Callable[[], Iterable[int]]]]:
         """Rows by the score ``strict_matches`` would give them, as suppliers per score.
@@ -829,6 +944,105 @@ class _SearchIndex:
             return None
         return {row: value for _key, row, value in heapq.nsmallest(limit, keyed)}
 
+    def bounded_winners(
+        self,
+        scored: dict[int, float],
+        query: str,
+        language: str,
+        near: tuple[float, float] | None,
+        requested: set[str],
+        limit: int,
+        *,
+        partial: bool,
+        locality: _LocalityIntent | None,
+        locality_hits: set[int],
+    ) -> dict[int, float]:
+        """The subset of ``scored`` that decides the first ``limit`` results of any query.
+
+        ``short_winners`` generalized to every ranking ``_search_uncached`` applies
+        (lexical, partial coverage, locality): rows are visited in ascending score and
+        grouped exactly as the grouping loop does, each group is keyed with exactly the
+        tuple ``rank`` would build for its candidate (same distance argument order, same
+        name fallback rule, same centrality arithmetic), and visiting stops once ``limit``
+        groups beat every score not yet visited (every ranking key starts with the score
+        or the score plus a non-negative penalty). Keys are unique per group (they end in
+        the base row's source ID), so the top ``limit`` groups are one fixed set, and the
+        grouping loop then builds and orders those candidates with the unchanged code.
+        Ranking every match instead built a dictionary and normalized a display name for
+        each of up to 35,000 groups.
+        """
+        by_score: dict[float, list[int]] = {}
+        for row, score in scored.items():
+            rows = by_score.get(score)
+            if rows is None:
+                by_score[score] = rows = []
+            rows.append(row)
+        values = sorted(by_score)
+        station_requested = "station" in requested
+        stop_requested = "stop" in requested
+        row_sid, row_station, row_rail = self.row_sid, self.row_station, self.row_rail
+        row_parent, row_group = self.row_parent, self.row_group
+        row_lat, row_lon, importance = self.row_lat, self.row_lon, self.importance
+        names = self.display_norm[language]
+        centers = locality.centers if locality is not None else ()
+        best: dict[int, tuple[float, int]] = {}
+        keyed: list[tuple[tuple, int, float]] = []
+        for step, value in enumerate(values):
+            fresh: list[int] = []
+            for row in by_score[value]:
+                # Same filter as the grouping loop: category requested, or a rail stop.
+                if not (
+                    row_rail[row] or (station_requested if row_station[row] else stop_requested)
+                ):
+                    continue
+                group = row_group[row]
+                current = best.get(group)
+                if current is None:
+                    best[group] = (value, row)
+                    fresh.append(group)
+                elif current[0] == value and row_sid[row] < row_sid[current[1]]:
+                    best[group] = (value, row)
+            for group in fresh:
+                row = best[group][1]
+                base = row_parent[row] if station_requested and row_parent[row] >= 0 else row
+                name = names[base]
+                if (
+                    base != row
+                    and row not in locality_hits
+                    and _score_normalized(query, [name], "") is None
+                ):
+                    # The station's label does not show the match: show the platform's.
+                    name = names[row]
+                located = row_lat[base] is not None
+                distance = math.inf
+                if near is not None and located:
+                    distance = _distance_m(near[0], near[1], row_lat[base], row_lon[base])
+                weight = max(importance[row], importance[base])
+                if partial:
+                    key: tuple = (value, distance, -weight, name, row_sid[base])
+                else:
+                    effective = value + (
+                        _FAR_PENALTY if near is not None and distance > _NEAR_FAR_M else 0
+                    )
+                    if locality is None:
+                        key = (effective, distance, name, row_sid[base])
+                    else:
+                        offset, centrality = math.inf, 0.0
+                        if centers and located:
+                            offset = min(
+                                _distance_m(center[0], center[1], row_lat[base], row_lon[base])
+                                for center in centers
+                            )
+                            centrality = weight * math.exp(-offset / _LOCALITY_DECAY_M)
+                        key = (effective, distance, -centrality, offset, -weight, name)
+                        key += (row_sid[base],)
+                keyed.append((key, row, value))
+            if len(keyed) >= limit:
+                bound = heapq.nsmallest(limit, (item[0][0] for item in keyed))[-1]
+                if step + 1 == len(values) or bound < values[step + 1]:
+                    break
+        return {row: value for _key, row, value in heapq.nsmallest(limit, keyed)}
+
     def strict_matches(self, query: str) -> dict[int, float]:
         """Best strict score per row; transliteration-folded matches rank lower."""
         best: dict[int, float] = {}
@@ -864,6 +1078,28 @@ class _SearchIndex:
             if score + _FOLDED_PENALTY < best.get(row_index, 5):
                 best[row_index] = score + _FOLDED_PENALTY
 
+    def _coverage_pool(self, tokens: list[str], need: int) -> Iterable[int]:
+        """Ascending rows where at least ``need`` tokens may open a word of a coverage label.
+
+        ``_coverage`` counts a token for a row only if a word of one of its literal or
+        folded labels starts with it, so the word also starts with the token's first two
+        characters: the row is in that pass's ``word_rows``. Folded labels differ from
+        literal ones only when ASCII, and the folded tables keep ASCII keys, so a
+        non-ASCII key needs only the literal table. Rows below ``need`` cannot qualify.
+        Without the tables every row is scanned (the reference path).
+        """
+        literal, folded = self.short_literal, self.short_folded
+        if literal is None or folded is None:
+            return range(len(self.rows))
+        counts: dict[int, int] = {}
+        for token in tokens:
+            rows = set(literal.word_rows(token))
+            if token[:_SHORT_QUERY_MAX_CHARS].isascii():
+                rows.update(folded.word_rows(token))
+            for row in rows:
+                counts[row] = counts.get(row, 0) + 1
+        return sorted(row for row, count in counts.items() if count >= need)
+
     def partial_matches(self, query: str) -> dict[int, int]:
         """Rows covering most significant tokens when no row matches all of them."""
         result: dict[int, int] = {}
@@ -879,7 +1115,7 @@ class _SearchIndex:
             # tokens must appear in at least `need - short` long-token sets.
             required = need - (len(tokens) - len(long_tokens))
             if required <= 0:
-                pool: set[int] | list[int] = range(len(self.rows))
+                pool: set[int] | list[int] = self._coverage_pool(tokens, need)
             else:
                 with self.lock:
                     sets = [self._token_rows(token) for token in long_tokens]
@@ -1038,6 +1274,25 @@ def _search_uncached(
                 locality_hits.add(row_index)
         scored, partial = ranked_scores, False
         centers = locality.centers
+    if (
+        short is None
+        and len(scored) > limit
+        and index.short_ranking_exact
+        and index.short_literal is not None
+        and index.short_folded is not None
+    ):
+        # Only the rows that decide the returned page are grouped and ranked below.
+        scored = index.bounded_winners(
+            scored,
+            normalized_query,
+            language,
+            near,
+            requested,
+            limit,
+            partial=partial,
+            locality=locality,
+            locality_hits=locality_hits,
+        )
 
     grouped: dict[str, dict[str, Any]] = {}
     for row_index, score in scored.items():
