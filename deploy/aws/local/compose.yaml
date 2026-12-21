@@ -77,12 +77,12 @@ services:
     image: ot-t5-api:local
     user: "10001"
     read_only: true
-    mem_limit: 192m
-    memswap_limit: 192m
+    mem_limit: 320m
+    memswap_limit: 320m
     cpuset: "0"
     cap_drop: ["ALL"]
     init: true
-    command: ["/app/.venv/bin/opentransit", "probe", "--generation", "/generation", "--engine-url", "http://127.0.0.1:8080", "--queries", "/generation/probe-queries.json", "--output", "/run/opentransit/probe.json"]
+    command: ["/app/.venv/bin/opentransit", "probe", "--generation", "/generation", "--engine-url", "http://127.0.0.1:8080", "--queries", "/generation/probe-queries.json", "--output", "/run/opentransit/probe.json", "--engine-wait-seconds", "600"]
     network_mode: "service:motis"
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -93,8 +93,6 @@ services:
     depends_on:
       init:
         condition: service_completed_successfully
-      motis:
-        condition: service_healthy
   api:
     container_name: ot-t5-api
     image: ot-t5-api:local

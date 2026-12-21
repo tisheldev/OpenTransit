@@ -334,3 +334,81 @@ def test_probe_total_deadline_and_cancellation_preserve_reports(current_generati
     assert (
         json.loads((tmp_path / "cancelled.json").read_text(encoding="utf-8"))["status"] == "failed"
     )
+
+
+def _loading_engine(refusals: int):
+    """An engine that refuses connections ``refusals`` times, then serves; records paths."""
+    seen = []
+
+    def respond(request):
+        seen.append(request.url.path)
+        if len(seen) <= refusals:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json=response_payload())
+
+    return httpx.MockTransport(respond), seen
+
+
+def test_probe_can_wait_for_a_loading_engine(current_generation, tmp_path, monkeypatch):
+    """Started before the engine listens, the probe verifies first and then waits for it."""
+
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("opentransit.build.probe.asyncio.sleep", no_sleep)
+    transport, seen = _loading_engine(refusals=3)
+    result = _probe(
+        current_generation,
+        "http://127.0.0.1:58082",
+        [journey()],
+        transport=transport,
+        report_path=tmp_path / "probe.json",
+        engine_wait_seconds=60,
+    )
+    assert result["status"] == "passed"
+    assert seen == ["/"] * 4 + ["/api/v6/plan"]
+    assert result["referenceContentCheck"]["sha256"] == result["referenceSha256"]
+
+
+def test_probe_without_a_wait_fails_on_an_engine_that_is_not_listening(
+    current_generation, tmp_path
+):
+    transport, seen = _loading_engine(refusals=1)
+    result = _probe(
+        current_generation,
+        "http://127.0.0.1:58082",
+        [journey()],
+        transport=transport,
+        report_path=tmp_path / "probe.json",
+    )
+    assert result["status"] == "failed"
+    assert seen == ["/api/v6/plan"]
+    assert result["journeys"][0]["failure"].startswith("ConnectError")
+
+
+def test_probe_refuses_an_engine_that_never_listens(current_generation, tmp_path, monkeypatch):
+    clock = iter(range(0, 10_000, 30))
+
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("opentransit.build.probe.asyncio.sleep", no_sleep)
+    transport, seen = _loading_engine(refusals=10_000)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: next(clock))
+        return await probe_generation(
+            current_generation,
+            "http://127.0.0.1:58082",
+            [journey()],
+            transport=transport,
+            report_path=tmp_path / "probe.json",
+            engine_wait_seconds=90,
+        )
+
+    result = asyncio.run(run())
+    assert result["status"] == "failed"
+    assert result["failure"] == "ValueError: Engine did not accept connections within the wait"
+    assert result["journeys"] == [] and set(seen) == {"/"}
+    assert json.loads((tmp_path / "probe.json").read_text(encoding="utf-8"))["status"] == "failed"

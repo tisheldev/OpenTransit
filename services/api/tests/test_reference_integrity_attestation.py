@@ -129,9 +129,9 @@ def test_tuple_row_content_hash_equals_the_row_factory_digest(built_reference, m
     factories = []
     original = reference_module._content_hash
 
-    def spy(connection, schema_version=None):
+    def spy(connection, schema_version=None, **kwargs):
         factories.append(connection.row_factory)
-        return original(connection, schema_version)
+        return original(connection, schema_version, **kwargs)
 
     monkeypatch.setattr(reference_module, "_content_hash", spy)
     store = ReferenceStore(built_reference, "fixture-generation")
