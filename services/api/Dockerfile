@@ -26,4 +26,10 @@ USER 10001
 # 60 s), so the proxy never reuses a connection uvicorn already closed (sporadic 502s). The
 # uvicorn CLI reads it, so it also applies to commands that replace CMD (ECS task definitions).
 ENV UVICORN_TIMEOUT_KEEP_ALIVE=75
+# uvloop (in the lock for Linux) is picked up by uvicorn's default `--loop auto`: the same
+# bytes on the wire for less CPU per request. The HTTP parser stays h11 by name: `--http auto`
+# would switch to httptools as soon as that package were installed, and httptools answers
+# malformed and unusual requests differently (other 400 bodies, no 16 KiB head limit,
+# missing Host accepted). Changing the parser is a decision about those responses.
+ENV UVICORN_HTTP=h11
 CMD ["/app/.venv/bin/uvicorn", "opentransit.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "info"]
