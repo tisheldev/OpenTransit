@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import csv
 import hashlib
 import io
@@ -24,6 +25,7 @@ import re
 import sqlite3
 import threading
 import zipfile
+from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1107,6 +1109,38 @@ class _StopRef:
     children: tuple[tuple[str, str, str | None], ...]
 
 
+class StopPoints:
+    """Every stop with a position, sorted by latitude: compact arrays built once per store.
+
+    ``box`` answers ``latitude BETWEEN south AND north AND longitude BETWEEN west AND
+    east`` exactly as SQLite does (inclusive comparisons of the same stored doubles; a
+    stop without both coordinates never matches), without reading or building a row per
+    candidate. About 0.9 MB for the national feed; the ID strings are shared with the
+    stop lookup.
+    """
+
+    def __init__(self, points: list[tuple[float, float, str]]) -> None:
+        points.sort(key=lambda point: point[0])
+        self.latitudes = array("d", (point[0] for point in points))
+        self.longitudes = array("d", (point[1] for point in points))
+        self.stop_ids = [point[2] for point in points]
+
+    def box(self, south: float, north: float, west: float, east: float) -> list[int]:
+        """Indexes of the points inside the box, in latitude order."""
+        longitudes = self.longitudes
+        return [
+            index
+            for index in range(
+                bisect.bisect_left(self.latitudes, south),
+                bisect.bisect_right(self.latitudes, north),
+            )
+            if west <= longitudes[index] <= east
+        ]
+
+    def __len__(self) -> int:
+        return len(self.stop_ids)
+
+
 class ReferenceStore:
     """Read-only query interface for one verified generation."""
 
@@ -1145,6 +1179,7 @@ class ReferenceStore:
         self._closed = False
         self._stations: list[tuple[dict[str, Any], frozenset[str]]] | None = None
         self._station_lock = threading.Lock()
+        self._siblings: dict[tuple[str, str], tuple[str, ...]] | None = None
         self._details = {"stop": ResultCache(DETAIL_CACHE_ENTRIES)}
         # Filled by the HTTP layer (api.routes.reference); dies with this store.
         self.response_cache = ResponseCache()
@@ -1177,7 +1212,7 @@ class ReferenceStore:
             self._translation_index = {
                 pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
             }
-            self._stop_refs = self._load_stop_refs(connection)
+            self._stop_refs, self.stop_points = self._load_stop_refs(connection)
             self._stop_facets = load_stop_facets(connection, route_type_mode)
         finally:
             connection.close()
@@ -1235,22 +1270,40 @@ class ReferenceStore:
             connection.close()
 
     @staticmethod
-    def _load_stop_refs(connection: sqlite3.Connection) -> dict[str, _StopRef]:
+    def _load_stop_refs(
+        connection: sqlite3.Connection,
+    ) -> tuple[dict[str, _StopRef], StopPoints]:
+        """The stop lookup and the stop positions, from one scan of ``stops``."""
         rows = connection.execute(
-            "SELECT stop_id, source_id, platform_code, parent_station FROM stops ORDER BY stop_id"
+            "SELECT stop_id, source_id, platform_code, parent_station, latitude, longitude "
+            "FROM stops ORDER BY stop_id"
         ).fetchall()
         children: dict[str, list[tuple[str, str, str | None]]] = {}
-        for stop_id, source_id, platform_code, parent in rows:
+        for stop_id, source_id, platform_code, parent, _, _ in rows:
             if parent is not None:
                 children.setdefault(parent, []).append((stop_id, source_id, platform_code))
         by_stop_id: dict[str, _StopRef] = {}
         by_source_id: dict[str, _StopRef] = {}
-        for stop_id, source_id, platform_code, _ in rows:
+        points = []
+        for stop_id, source_id, platform_code, _, latitude, longitude in rows:
             ref = _StopRef(stop_id, source_id, platform_code, tuple(children.get(stop_id, ())))
             by_stop_id[stop_id] = ref
             by_source_id[source_id] = ref
+            if latitude is not None and longitude is not None:
+                points.append((latitude, longitude, stop_id))
         # stop() matches either column; a stop ID wins over another stop's source ID.
-        return {**by_source_id, **by_stop_id}
+        return {**by_source_id, **by_stop_id}, StopPoints(points)
+
+    def _stop_rows(self, connection: sqlite3.Connection, stop_ids: list[str]) -> dict:
+        """Full ``stops`` rows by stop ID (primary-key lookups, at most 500 per statement)."""
+        rows = {}
+        for chunk_start in range(0, len(stop_ids), 500):
+            chunk = stop_ids[chunk_start : chunk_start + 500]
+            for row in connection.execute(
+                f"SELECT * FROM stops WHERE stop_id IN ({','.join('?' * len(chunk))})", chunk
+            ):
+                rows[row["stop_id"]] = row
+        return rows
 
     def stop_ref(self, stop_id: str) -> dict[str, Any] | None:
         """The identity fields departures and journeys need, from memory (no SQLite, no I/O).
@@ -1392,29 +1445,32 @@ class ReferenceStore:
         lat_delta = radius_m / 110_574
         lon_scale = max(0.01, math.cos(math.radians(latitude)))
         lon_delta = min(180, radius_m / (111_320 * lon_scale))
-        with self._connect() as connection:
-            candidates = connection.execute(
-                "SELECT * FROM stops WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?",
-                (
-                    max(-90, latitude - lat_delta),
-                    min(90, latitude + lat_delta),
-                    max(-180, longitude - lon_delta),
-                    min(180, longitude + lon_delta),
-                ),
-            ).fetchall()
-            found = []
-            for row in candidates:
-                distance = _distance_m(latitude, longitude, row["latitude"], row["longitude"])
-                if distance <= radius_m:
-                    item = self._listed_stop_item(row)
-                    item["distance_m"] = distance
-                    found.append(item)
-        found.sort(key=lambda row: (row["distance_m"], row["stop_id"]))
+        # The same box and distance test as the former SQL scan, on the in-memory positions;
+        # only the page's rows are read. (distance, stop_id) pairs sort like the items did.
+        points = self.stop_points
+        latitudes, longitudes, stop_ids = points.latitudes, points.longitudes, points.stop_ids
+        found = []
+        for index in points.box(
+            max(-90, latitude - lat_delta),
+            min(90, latitude + lat_delta),
+            max(-180, longitude - lon_delta),
+            min(180, longitude + lon_delta),
+        ):
+            distance = _distance_m(latitude, longitude, latitudes[index], longitudes[index])
+            if distance <= radius_m:
+                found.append((distance, stop_ids[index]))
+        found.sort()
         if after is not None:
-            found = [row for row in found if [row["distance_m"], row["stop_id"]] > after]
-        return self._page(
-            found[: limit + 1], limit, query, lambda row: [row["distance_m"], row["stop_id"]]
-        )
+            found = [pair for pair in found if list(pair) > after]
+        page = found[: limit + 1]
+        with self._connect() as connection:
+            rows = self._stop_rows(connection, [stop_id for _, stop_id in page])
+        items = []
+        for distance, stop_id in page:
+            item = self._listed_stop_item(rows[stop_id])
+            item["distance_m"] = distance
+            items.append(item)
+        return self._page(items, limit, query, lambda row: [row["distance_m"], row["stop_id"]])
 
     def stops_in_bbox(
         self,
@@ -1476,20 +1532,31 @@ class ReferenceStore:
                 if len(found) > limit:
                     break
             return self._page(found, limit, query, lambda row: [row["stop_id"]])
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM stops WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
-                "AND stop_id > ? ORDER BY stop_id" + ("" if selected else " LIMIT ?"),
-                (south, north, west, east, start) + (() if selected else (limit + 1,)),
+        # The former SQL (the box, stop_id > start, ORDER BY stop_id, the first limit + 1
+        # whose mode matches) on the in-memory positions and facets; only those rows are read.
+        # Python orders str by code point, SQLite TEXT by UTF-8 bytes: the same order. A
+        # cursor position SQLite could not bind (a lone surrogate) is still refused.
+        start.encode("utf-8")
+        stop_ids = self.stop_points.stop_ids
+        candidates = sorted(
+            stop_id
+            for stop_id in (
+                stop_ids[index] for index in self.stop_points.box(south, north, west, east)
             )
-            found = []
-            for row in rows:
-                item = self._listed_stop_item(row)
-                if selected is not None and item["mode"] not in selected:
+            if stop_id > start
+        )
+        page = []
+        for stop_id in candidates:
+            if selected is not None:
+                mode = self._stop_facets.get(stop_id, _NO_STOP_FACETS).mode
+                if mode not in selected:
                     continue
-                found.append(item)
-                if len(found) > limit:
-                    break
+            page.append(stop_id)
+            if len(page) > limit:
+                break
+        with self._connect() as connection:
+            rows = self._stop_rows(connection, page)
+        found = [self._listed_stop_item(rows[stop_id]) for stop_id in page]
         return self._page(found, limit, query, lambda row: [row["stop_id"]])
 
     def _station_items(self) -> list[tuple[dict[str, Any], frozenset[str]]]:
@@ -1527,6 +1594,27 @@ class ReferenceStore:
                 for item in sorted(items, key=lambda item: item["stop_id"])
             ]
             return self._stations
+
+    def _sibling_routes(self, connection: sqlite3.Connection) -> dict[tuple[str, str], tuple]:
+        """Route IDs by (agency_id, the part of route_desc before its first '-'), built once.
+
+        The answer of ``agency_id=? AND description LIKE '<code>-%' ORDER BY route_id``
+        for a line code (digits, so no LIKE wildcard and no case): exactly the routes of
+        that agency whose description starts with the code and a '-'. About 0.5 MB.
+        """
+        with self._station_lock:
+            if self._siblings is None:
+                groups: dict[tuple[str, str], list[str]] = {}
+                for route_id, agency_id, description in connection.execute(
+                    "SELECT route_id, agency_id, description FROM routes ORDER BY route_id"
+                ):
+                    if agency_id is None or description is None or "-" not in description:
+                        continue
+                    groups.setdefault((agency_id, description.split("-", 1)[0]), []).append(
+                        route_id
+                    )
+                self._siblings = {key: tuple(route_ids) for key, route_ids in groups.items()}
+            return self._siblings
 
     def read_rows(self, sql: str, parameters: tuple | list = ()) -> list[sqlite3.Row]:
         """Rows of one read-only query, for modules that index this generation themselves.
@@ -1871,15 +1959,12 @@ class ReferenceStore:
             # line code before the first '-' of route_desc ("55008-1-0", "55008-2-0").
             owner = {route_id: route_id for route_id in route_ids}
             if all_patterns:
+                siblings = self._sibling_routes(connection)
                 for row in page_routes:
                     line_code = _line_code(row["description"])
                     if line_code is None or row["agency_id"] is None:
                         continue
-                    for (sibling,) in connection.execute(
-                        "SELECT route_id FROM routes INDEXED BY routes_agency_idx "
-                        "WHERE agency_id=? AND description LIKE ? ORDER BY route_id",
-                        (row["agency_id"], line_code + "-%"),
-                    ):
+                    for sibling in siblings.get((row["agency_id"], line_code), ()):
                         if sibling not in owner:
                             owner[sibling] = row["route_id"]
             patterns_by_route: dict[str, list[dict[str, Any]]] = {}

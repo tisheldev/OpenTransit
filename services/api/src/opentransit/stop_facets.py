@@ -15,7 +15,7 @@ _EARTH_RADIUS_METRES = 6_371_008.8
 _MIN_SEPARATION_METRES = 1.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StopFacets:
     mode: str | None
     bearing_degrees: float | None
@@ -67,7 +67,12 @@ def mean_bearing(
         return None
     east = sum(math.sin(math.radians(bearing)) for bearing in bearings)
     north = sum(math.cos(math.radians(bearing)) for bearing in bearings)
-    if math.hypot(east, north) / len(bearings) < min_agreement:
+    return _mean_of(east, north, len(bearings), min_agreement)
+
+
+def _mean_of(east: float, north: float, count: int, min_agreement: float) -> float | None:
+    """``mean_bearing`` from the sums of the bearings' unit vectors."""
+    if math.hypot(east, north) / count < min_agreement:
         return None
     return round(math.degrees(math.atan2(east, north)), 1) % 360.0
 
@@ -98,18 +103,43 @@ def load_stop_facets(
     for route_id, stop_id in connection.execute("SELECT route_id, stop_id FROM route_stops"):
         stop_modes[stop_id].add(route_modes.get(route_id, unknown_route_mode))
 
-    leaving: dict[str, list[float]] = defaultdict(list)
-    arriving: dict[str, list[float]] = defaultdict(list)
+    # Patterns share most of their consecutive stop pairs (about 52,000 distinct pairs in
+    # 239,000 hops nationally), so each pair's bearing and unit vector are computed once
+    # and the stops keep pair numbers. The per-stop lists hold the same values in the same
+    # order as before, and are summed by the same ``sum``, so every mean is unchanged.
+    pair_numbers: dict[tuple[str, str], int | None] = {}
+    sines: list[float] = []
+    cosines: list[float] = []
+    leaving: dict[str, list[int]] = defaultdict(list)
+    arriving: dict[str, list[int]] = defaultdict(list)
     previous_pattern = previous_stop = None
     for pattern_id, stop_id in connection.execute(
         "SELECT pattern_id, stop_id FROM pattern_stops ORDER BY pattern_id, sequence"
     ):
         if pattern_id == previous_pattern and stop_id != previous_stop:
-            bearing = _bearing_between(positions.get(previous_stop), positions.get(stop_id))
-            if bearing is not None:
-                leaving[previous_stop].append(bearing)
-                arriving[stop_id].append(bearing)
+            pair = (previous_stop, stop_id)
+            if pair in pair_numbers:
+                number = pair_numbers[pair]
+            else:
+                bearing = _bearing_between(positions.get(previous_stop), positions.get(stop_id))
+                number = None
+                if bearing is not None:
+                    number = len(sines)
+                    sines.append(math.sin(math.radians(bearing)))
+                    cosines.append(math.cos(math.radians(bearing)))
+                pair_numbers[pair] = number
+            if number is not None:
+                leaving[previous_stop].append(number)
+                arriving[stop_id].append(number)
         previous_pattern, previous_stop = pattern_id, stop_id
+    del pair_numbers
+
+    def mean(numbers: list[int]) -> float | None:
+        if not numbers:
+            return None
+        east = sum([sines[number] for number in numbers])
+        north = sum([cosines[number] for number in numbers])
+        return _mean_of(east, north, len(numbers), MIN_BEARING_AGREEMENT)
 
     facets: dict[str, StopFacets] = {}
     for stop_id in positions:
@@ -117,9 +147,9 @@ def load_stop_facets(
         if not modes:
             modes = set().union(*(stop_modes.get(child, ()) for child in children.get(stop_id, ())))
         if leaving.get(stop_id):
-            bearing, source = mean_bearing(leaving[stop_id]), "next_stop"
+            bearing, source = mean(leaving[stop_id]), "next_stop"
         else:
-            bearing, source = mean_bearing(arriving.get(stop_id, ())), "previous_stop"
+            bearing, source = mean(arriving.get(stop_id, [])), "previous_stop"
         facets[stop_id] = StopFacets(
             dominant_mode(modes), bearing, source if bearing is not None else None
         )

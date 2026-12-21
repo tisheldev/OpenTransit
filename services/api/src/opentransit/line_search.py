@@ -17,6 +17,7 @@ import math
 import re
 import threading
 import weakref
+from array import array
 from dataclasses import dataclass
 from typing import Any
 
@@ -106,6 +107,35 @@ class LineIndex:
             key=lambda line: (line.folded, line.key),
         )
         self._folded = [line.folded for line in self._sorted]
+        self._build_stop_lines(store)
+
+    def _build_stop_lines(self, store) -> None:
+        """Which lines serve each stop, aligned with ``store.stop_points`` (compact arrays).
+
+        For each positioned stop, the distinct indexes (into ``self._lines``) of the lines
+        whose routes call there: the ``route_stops`` rows ``_nearest`` used to read per
+        request. About 1 MB for the national feed.
+        """
+        self._lines = list(self.by_key.values())
+        self._line_number = {line.key: number for number, line in enumerate(self._lines)}
+        route_line = {
+            route_id: number
+            for number, line in enumerate(self._lines)
+            for route_id in line.route_ids
+        }
+        self._points = points = store.stop_points
+        point_number = {stop_id: number for number, stop_id in enumerate(points.stop_ids)}
+        served: list[set[int]] = [set() for _ in range(len(points))]
+        for route_id, stop_id in store.read_rows("SELECT route_id, stop_id FROM route_stops"):
+            number = point_number.get(stop_id)
+            line = route_line.get(route_id)
+            if number is not None and line is not None:
+                served[number].add(line)
+        self._stop_line_offsets = offsets = array("i", [0])
+        self._stop_line_numbers = numbers = array("i")
+        for lines in served:
+            numbers.extend(sorted(lines))
+            offsets.append(len(numbers))
 
     def matches(self, query: str) -> list[Line]:
         """Lines whose number starts with ``query`` (already folded)."""
@@ -260,38 +290,46 @@ class LineIndex:
             return {}
         lat_delta = NEAREST_STOP_RADIUS_M / 110_574
         lon_delta = NEAREST_STOP_RADIUS_M / (111_320 * max(0.01, math.cos(math.radians(latitude))))
-        stops = {}
-        for row in self._store.read_rows(
-            "SELECT stop_id, name, latitude, longitude FROM stops "
-            "WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?",
-            (
-                latitude - lat_delta,
-                latitude + lat_delta,
-                longitude - lon_delta,
-                longitude + lon_delta,
-            ),
+        # The former box query and distance test on the in-memory positions, then the lines
+        # serving each stop from memory instead of its route_stops rows. Each line keeps
+        # its smallest (distance, stop_id), as before; only the winners' names are read.
+        points = self._points
+        wanted = bytearray(len(self._lines))
+        for line in lines:
+            wanted[self._line_number[line.key]] = 1
+        offsets, numbers = self._stop_line_offsets, self._stop_line_numbers
+        best: dict[int, tuple[float, str]] = {}
+        for index in points.box(
+            latitude - lat_delta, latitude + lat_delta, longitude - lon_delta, longitude + lon_delta
         ):
-            distance = _distance_m(latitude, longitude, row["latitude"], row["longitude"])
-            if distance <= NEAREST_STOP_RADIUS_M:
-                stops[row["stop_id"]] = (distance, row["name"])
-        owner = {route_id: line.key for line in lines for route_id in line.route_ids}
-        nearest: dict[str, dict[str, Any]] = {}
-        stop_ids = sorted(stops)
-        for chunk_start in range(0, len(stop_ids), 500):
-            chunk = stop_ids[chunk_start : chunk_start + 500]
+            distance = _distance_m(
+                latitude, longitude, points.latitudes[index], points.longitudes[index]
+            )
+            if distance > NEAREST_STOP_RADIUS_M:
+                continue
+            candidate = (distance, points.stop_ids[index])
+            for number in numbers[offsets[index] : offsets[index + 1]]:
+                if wanted[number]:
+                    current = best.get(number)
+                    if current is None or candidate < current:
+                        best[number] = candidate
+        names = {}
+        winners = sorted({stop_id for _, stop_id in best.values()})
+        for chunk_start in range(0, len(winners), 500):
+            chunk = winners[chunk_start : chunk_start + 500]
             for row in self._store.read_rows(
-                "SELECT route_id, stop_id FROM route_stops INDEXED BY route_stops_stop_idx "
-                f"WHERE stop_id IN ({','.join('?' * len(chunk))})",
+                f"SELECT stop_id, name FROM stops WHERE stop_id IN ({','.join('?' * len(chunk))})",
                 chunk,
             ):
-                key = owner.get(row["route_id"])
-                if key is None:
-                    continue
-                distance, name = stops[row["stop_id"]]
-                best = nearest.get(key)
-                if best is None or (distance, row["stop_id"]) < (best["distance"], best["stop_id"]):
-                    nearest[key] = {"stop_id": row["stop_id"], "name": name, "distance": distance}
-        return nearest
+                names[row["stop_id"]] = row["name"]
+        return {
+            self._lines[number].key: {
+                "stop_id": stop_id,
+                "name": names[stop_id],
+                "distance": distance,
+            }
+            for number, (distance, stop_id) in best.items()
+        }
 
 
 def _check_position(latitude: float | None, longitude: float | None) -> None:
