@@ -237,7 +237,7 @@
       "image": "{{ECR_REGISTRY}}/opentransit-api@{{API_DIGEST}}",
       "essential": false,
       "user": "10001",
-      "memory": 192,
+      "memory": 320,
       "command": [
         "/app/.venv/bin/opentransit",
         "probe",

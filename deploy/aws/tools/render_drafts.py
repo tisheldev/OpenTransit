@@ -88,7 +88,7 @@ VARIANTS = {
         "cpu": "1024",
         "memory": "3072",
         "addresses": True,
-        "limits": {"init": 192, "motis": 1280, "photon": 768, "verifier": 192, "api": 512},
+        "limits": {"init": 192, "motis": 1280, "photon": 768, "verifier": 320, "api": 512},
     },
     "1vcpu-4gib": {
         "file": "ecs/variants/task-definition.1vcpu-4gib.json",

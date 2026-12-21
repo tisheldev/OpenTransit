@@ -67,7 +67,7 @@ def test_committed_drafts_match_the_renderer():
 def test_recommended_budget_and_overlap_numbers():
     item = validate.budget(_task())
     assert item["taskMemoryMiB"] == 3072 and item["cpuUnits"] == 1024
-    assert item["containerLimitSumMiB"] == 2944 and item["unallocatedMiB"] == 128
+    assert item["containerLimitSumMiB"] == 3072 and item["unallocatedMiB"] == 0
     assert item["replacementOverlapMiB"] == 6144 and item["overlapHeadroomMiB"] == 2048
     four = validate.budget(_task("1vcpu-4gib"))
     assert four["replacementOverlapMiB"] == validate.CEILING_MIB  # equals, never exceeds

@@ -77,8 +77,8 @@ services:
     image: ot-t5-api:local
     user: "10001"
     read_only: true
-    mem_limit: 192m
-    memswap_limit: 192m
+    mem_limit: 320m
+    memswap_limit: 320m
     cpuset: "0"
     cap_drop: ["ALL"]
     init: true
