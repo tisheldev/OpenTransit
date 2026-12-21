@@ -65,6 +65,7 @@ average 0.0708 requests/s per concurrently active user (low 0.017, high 0.171), 
 
 import argparse
 import asyncio
+import base64
 import json
 import math
 import multiprocessing
@@ -172,12 +173,11 @@ def load_catalog(spec: dict) -> tuple[list[str], list[str], list[list[tuple]], d
                             f"10.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
                         )
                         serial += 1
-                    built.append(
-                        (
-                            targets.index(target),
-                            encode_request(request, hosts[target], head),
-                        )
-                    )
+                    if "wire" in request:  # exact captured bytes (engine floor replay)
+                        data = base64.b64decode(request["wire"])
+                    else:
+                        data = encode_request(request, hosts[target], head)
+                    built.append((targets.index(target), data))
                 stages.append(tuple(built))
             items.append(tuple(stages))
         if not items:

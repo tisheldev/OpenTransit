@@ -1,4 +1,93 @@
-# Scheduled API load scenarios
+# Load and performance tools
+
+Two generations of tooling live here. The **local performance harness** (first section) is
+what baseline-against-candidate server measurements use. The k6 scenarios below it were
+prepared earlier for an authorized remote origin and were never run; they are kept, and are
+superseded for local measurement.
+
+## Local performance harness
+
+Measurement tooling only: nothing here is part of a product image, acceptance evidence or
+a Fargate test. It measures one production-shaped task on this machine: MOTIS, Photon and
+the API with the task definition's commands, users, read-only roots and memory limits
+(1280 / 768 / 512 MiB), all three pinned to **one** CPU, the load generator on other CPUs.
+Each tool's module docstring is its reference; this is the map.
+
+| Tool | Purpose |
+| --- | --- |
+| `perf_stack.py` | Start/stop the stack (`up`, `api` to swap only the API source on warm engines, `down`, `status`, `calibrate`). Shapes: `--cpu 2` (1 vCPU), `--cpu 2,3` (2 vCPU), `--cpu 2 --cpu-quota 0.5` (half a CPU as a task-wide quota on a parent cgroup). Each source tree is baked into its own image in the production layout; no bind mounts on `sys.path`. |
+| `corpus.py` | Deterministic request corpus from a generation: `golden.jsonl` (identity), per-class load pools, repeat-heavy pools, mixes. |
+| `mix-session.json` | The primary load mix, derived from the web client's request pattern (assumptions, labelled as such in the evidence). |
+| `perf_load.py` | Open-loop generator (latency from the scheduled send time), rate ladder to the maximum sustainable rate under an SLO, closed loop; per-container CPU and memory from cgroups; plays the load balancer (`/readyz` every 10 s, 2 s timeout) and probes `/healthz` each second. `selftest` proves its own headroom. |
+| `perf_run.py` | One command: source A (and B, interleaved A,B,A,B) x repetitions x phases; one new JSON evidence file per source. |
+| `perf_compare.py` | Before/after table with ratios; marks differences that are within run-to-run noise. |
+| `perf_floor.py` | Engine floor: replays the exact engine calls the API makes against the engines alone; full stack / engines alone = API overhead. `compare` checks two sources send the engines the same calls. |
+| `golden.py` | Identity gate: record and diff responses byte for byte (ordered headers, request-id contract, connection behaviour, gzip encoding facts; `--order`, `--repeat`, `--concurrency`). |
+| `corpus_edge.py` | Edge-case request list for the identity gate (encodings, query normalization, body boundaries, protocol surface). |
+| `golden_clocks.py` | The identity gate at several application clocks (current, aging, stale, expired, outside coverage), restart per clock or one process stepped through them (`OT_PERF_NOW_FILE`). |
+| `proto_probe.py` | Raw-socket protocol probes (malformed and unusual HTTP) and a byte comparison of two origins. |
+| `engine_proxy.py` | Engine-boundary proxy: record engine calls, inject faults, replay. |
+| `perf_dev.py`, `perf_app.py`, `perf_probe.py` | Shared development stack (bind-mounted source: fine for identity, not for timing), pinned/stepping clock app factory, structural probe. |
+
+Typical session (Git Bash, repository root; Python through the API project's environment):
+
+```sh
+PY="uv run --project services/api --locked python"
+G=C:/ot/generations/20261114           # prepared generation (read-only)
+C=C:/ot/perf/harness/corpus/v1         # request corpus
+E=C:/ot/perf/harness/evidence          # evidence directory (files are never overwritten)
+
+# once per generation: the request corpus (needs a serving API for that generation)
+$PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out $C
+
+# baseline alone, all phases, three repetitions
+$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
+    --corpus $C --out $E --cpu 2 --gen-cpus 3-4
+
+# baseline against a candidate, interleaved on the same warm engines
+$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
+    --label-b cand --src-b <candidate>/services/api/src --corpus $C --out $E --cpu 2
+
+# the comparison table (perf_run prints it too when given two sources)
+$PY tools/load/perf_compare.py $E/base-<UTC>.json $E/cand-<UTC>.json
+
+# engine floor on a running stack (perf_run --keep-stack, or perf_stack.py up)
+$PY tools/load/perf_floor.py run --stack h1 --src <baseline>/services/api/src --corpus $C --out $E
+
+# identity gate: golden corpus, edge corpus, clocks, protocol
+python tools/load/golden.py record --base-url http://127.0.0.1:8600 --requests $C/golden.jsonl --output base.jsonl
+python tools/load/golden.py diff base.jsonl cand.jsonl
+python tools/load/corpus_edge.py --api http://127.0.0.1:8600 --output edge.jsonl
+python tools/load/golden_clocks.py --src-a <baseline>/services/api/src --src-b <candidate>/services/api/src \
+    --requests $C/golden.jsonl --out C:/ot/perf/harness/clocks/<name> [--stepping]
+python tools/load/proto_probe.py diff http://127.0.0.1:8600 http://127.0.0.1:8621
+```
+
+Reading an evidence file (`kind: ot-perf-evidence`): `summary.maxSustainableRps` has, per
+mix and per class, the median over repetitions with `min`, `max` and `spreadPct`, the rate
+at which the load-balancer check never failed twice in a row, and CPU milliseconds per
+request per container at that rate; `summary.service` has the single-connection service
+table; `summary.concurrentUsers` applies the client-derived **model** to the measured rate
+(a model, not a measurement); `reps[*].phases` holds every step's raw summary. A file with
+`"shakedown": true` is a tool check, not a result.
+
+Validity and noise, enforced or recorded by the tools:
+
+- The generator reports its own scheduling lag for every step; a step it could not drive
+  on schedule is marked invalid and never counts as passing.
+- `perf_stack.py` refuses to start when another container is pinned to the measurement or
+  generator CPUs; each step records what else ran on the measurement CPU
+  (`measurementCpus.unattributedShare`).
+- A CPU micro-benchmark runs on the measurement CPU before and after every repetition.
+- Run at least three repetitions; a difference counts only when the two ranges of
+  repetition values do not overlap (`perf_compare.py` says `distinct` or `within noise`).
+- Docker Desktop runs in a virtual machine whose CPUs the Windows host schedules: pauses
+  of tens of milliseconds happen and cannot be pinned away. They bound how stable p99 and
+  maxima can be; medians, p95 and CPU per request are the stable numbers.
+- This is one machine, one CPU model and a loopback network: ratios between two sources
+  transfer to production, absolute rates do not without a run there.
+
+## Scheduled k6 scenarios (earlier; prepared, not run; superseded for local measurement)
 
 **Prepared, not run.** Use installed **k6 1.x** (legacy end-of-test JSON summary)
 and Python 3.11+ for the offline join. These files do not install packages, fetch
@@ -56,7 +145,7 @@ remain in latency samples and fail the error threshold. Valid empty/no-route res
 are success; partial search is counted separately. Envelope checks are not H3/H4,
 category completeness, trip parity or mixed-generation acceptance.
 
-## Separate server timing
+### Separate server timing
 
 The current API logs sanitized `request_id`, route template, status and `duration_ms`;
 it has **no Server-Timing header**. Export those application logs only to
