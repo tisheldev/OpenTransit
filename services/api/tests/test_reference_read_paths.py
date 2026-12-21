@@ -257,7 +257,7 @@ def test_routes_by_stop_query_drives_from_the_stop_index(store):
     with store._connect() as connection:
         pass
     connection.set_trace_callback(traced.append)  # The idle connection the query reuses.
-    store._routes("mot:stop:station", None, None, 20, None)
+    store.routes("mot:stop:station", None, None, 20, None)
     connection.set_trace_callback(None)
     sql = next(statement for statement in traced if "route_stops" in statement)
     plan = " | ".join(row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + sql))
@@ -309,9 +309,8 @@ def test_construction_holds_no_connection_open(store):
 def test_concurrent_reads_from_many_threads_match_single_threaded_results(store):
     stop_ids = [row["stop_id"] for row in _stop_rows(store)]
     expected = {stop_id: store._stop(stop_id) for stop_id in stop_ids}
-    expected_routes = {
-        stop_id: store._routes(stop_id, None, None, 20, None) for stop_id in stop_ids
-    }
+    expected_routes = {stop_id: store.routes(stop_id, None, None, 20, None) for stop_id in stop_ids}
+    expected_patterns = store.patterns("bus_7", 20, None)
     barrier = threading.Barrier(8)
 
     def read(index):
@@ -329,7 +328,7 @@ def test_concurrent_reads_from_many_threads_match_single_threaded_results(store)
     for stop_id, stop, routes, patterns in results:
         assert stop == expected[stop_id]
         assert routes == expected_routes[stop_id]
-        assert patterns == store._patterns("bus_7", 20, None)
+        assert patterns == expected_patterns
     assert len(store._idle) <= CONNECTION_POOL_IDLE
 
 
@@ -342,29 +341,21 @@ def test_cached_results_equal_fresh_queries_and_cannot_be_edited_by_callers(stor
     assert again["translations"]["he"] == "תחנה מרכזית"
     assert len(again["children"]) == 2
 
-    route = store.route("bus_7")
-    route["patterns"].clear()
-    assert store.route("bus_7") == store._route("bus_7", 20)
-    page = store.patterns("bus_7", limit=1)
-    assert store.patterns("bus_7", limit=1) == store._patterns("bus_7", 1, None)
-    assert store.patterns("bus_7", limit=1, cursor=page["next_cursor"]) == store._patterns(
-        "bus_7", 1, page["next_cursor"]
-    )
     assert store._details["stop"].hits >= 1
-    assert store._details["route"].hits >= 1
+    # The HTTP layer caches rendered responses instead of store results.
+    assert store.stop("mot:stop:station", cached=False) == again
+    assert store._details["stop"].misses == 1
 
 
 def test_misses_and_invalid_requests_are_not_cached(store):
     assert store.stop("mot:stop:missing") is None
     assert store.route("mot:route:missing") is None
     assert len(store._details["stop"]) == 0
-    assert len(store._details["route"]) == 0
     with pytest.raises(ValueError):
         store.routes("mot:stop:station", cursor="not-a-cursor")
     with pytest.raises(ValueError):
         store.patterns("bus_7", limit=0)
-    assert len(store._details["routes"]) == 0
-    assert len(store._details["patterns"]) == 0
+    assert len(store.response_cache) == 0
 
 
 def test_cursors_stay_bound_to_the_query_through_the_cache(store):

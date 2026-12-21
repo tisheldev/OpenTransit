@@ -5,8 +5,9 @@ large feed never needs to be retained in Python memory. Query connections are
 read-only and every page cursor is bound to its generation and query.
 
 Serving reuses a few long-lived read-only connections and keeps small per-generation
-indexes in memory (translations, the stop lookup used by departures and journeys, and
-an LRU of detail results); the file is immutable, so none of them can go stale.
+indexes in memory (translations, the stop lookup used by departures and journeys, an LRU
+of stop details and a size-bounded LRU of rendered HTTP responses); the file is
+immutable, so none of them can go stale.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import re
 import sqlite3
 import threading
 import zipfile
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,8 +89,16 @@ LOCALITY_TABLES = ("localities", "locality_names", "stop_localities")
 CONNECTION_POOL_IDLE = 4
 CONNECTION_MMAP_BYTES = 256 * 1024 * 1024
 CONNECTION_CACHE_KIB = 16 * 1024
-# Detail/list results per kind (stop, route, routes, patterns) kept per generation.
+# Stop details kept per generation for in-process callers (departures look up stations).
 DETAIL_CACHE_ENTRIES = 256
+# Rendered reference responses per generation (API-PERF ref): bounded by their UTF-8 size,
+# about a third of what the same results cost as Python objects. The largest page (a
+# national hub's lines with every pattern) is about 0.7 MB; bigger ones are not kept.
+RESPONSE_CACHE_BYTES = 16 * 1024 * 1024
+RESPONSE_CACHE_ENTRIES = 4096
+RESPONSE_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024
+# Accounted per entry on top of its bytes: the key tuple, the LRU slot and two bytes objects.
+_RESPONSE_ENTRY_OVERHEAD = 512
 # The translation pairs served by stop() and route(), indexed once per store (1.1).
 SERVED_TRANSLATIONS = (("stops", "stop_name"), ("routes", "route_long_name"))
 LOCALITY_PROVENANCE_KEY = "localityProvenance"
@@ -1038,6 +1048,57 @@ class _TranslationIndex:
         return translations
 
 
+class ResponseCache:
+    """Thread-safe LRU of rendered responses (tuples of ``bytes``) bounded by total size.
+
+    Values are immutable, so hits need no defensive copy. Two requests racing on one key
+    store equal bytes; the later store wins.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int = RESPONSE_CACHE_BYTES,
+        max_entries: int = RESPONSE_CACHE_ENTRIES,
+        max_entry_bytes: int = RESPONSE_CACHE_MAX_ENTRY_BYTES,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.max_entry_bytes = max_entry_bytes
+        self._entries: OrderedDict[Any, tuple[tuple[bytes, ...], int]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.bytes = 0
+
+    def get(self, key) -> tuple[bytes, ...] | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[0]
+
+    def put(self, key, value: tuple[bytes, ...]) -> None:
+        size = sum(len(part) for part in value) + _RESPONSE_ENTRY_OVERHEAD
+        if size > self.max_entry_bytes:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self.bytes -= previous[1]
+            self._entries[key] = (value, size)
+            self.bytes += size
+            while self.bytes > self.max_bytes or len(self._entries) > self.max_entries:
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self.bytes -= evicted
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self.bytes = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
 @dataclass(frozen=True)
 class _StopRef:
     stop_id: str
@@ -1084,10 +1145,9 @@ class ReferenceStore:
         self._closed = False
         self._stations: list[tuple[dict[str, Any], frozenset[str]]] | None = None
         self._station_lock = threading.Lock()
-        self._details = {
-            kind: ResultCache(DETAIL_CACHE_ENTRIES)
-            for kind in ("stop", "route", "routes", "patterns", "lines")
-        }
+        self._details = {"stop": ResultCache(DETAIL_CACHE_ENTRIES)}
+        # Filled by the HTTP layer (api.routes.reference); dies with this store.
+        self.response_cache = ResponseCache()
         # Verification uses its own connection, closed before the store is returned, so
         # no handle is held on the file until the first served request.
         connection = self._open_connection()
@@ -1502,7 +1562,14 @@ class ReferenceStore:
             "bearing_source": facets.bearing_source,
         }
 
-    def stop(self, stop_id: str) -> dict[str, Any] | None:
+    def stop(self, stop_id: str, *, cached: bool = True) -> dict[str, Any] | None:
+        """A stop with its translations, children, routes and parent.
+
+        ``cached`` keeps the result in the per-generation LRU (for in-process callers); the
+        HTTP layer caches its rendered response instead and passes False.
+        """
+        if not cached:
+            return self._stop(stop_id)
         return self._cached("stop", (stop_id,), lambda: self._stop(stop_id))
 
     def _stop(self, stop_id: str) -> dict[str, Any] | None:
@@ -1650,19 +1717,6 @@ class ReferenceStore:
         limit: int = DEFAULT_PAGE_SIZE,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        key = (stop_id, agency_id, short_name, limit, cursor)
-        return self._cached(
-            "routes", key, lambda: self._routes(stop_id, agency_id, short_name, limit, cursor)
-        )
-
-    def _routes(
-        self,
-        stop_id: str | None,
-        agency_id: str | None,
-        short_name: str | None,
-        limit: int,
-        cursor: str | None,
-    ) -> dict[str, Any]:
         limit = _page_limit(limit)
         if stop_id is None and agency_id is None and short_name is None:
             raise ValueError("At least one route selector is required")
@@ -1707,11 +1761,6 @@ class ReferenceStore:
         route_id: str,
         pattern_limit: int = DEFAULT_PAGE_SIZE,
     ) -> dict[str, Any] | None:
-        return self._cached(
-            "route", (route_id, pattern_limit), lambda: self._route(route_id, pattern_limit)
-        )
-
-    def _route(self, route_id: str, pattern_limit: int) -> dict[str, Any] | None:
         pattern_limit = _page_limit(pattern_limit)
         source_id = route_id.removeprefix(ROUTE_PREFIX)
         with self._connect() as connection:
@@ -1758,11 +1807,6 @@ class ReferenceStore:
         limit: int = DEFAULT_PAGE_SIZE,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        return self._cached(
-            "patterns", (route_id, limit, cursor), lambda: self._patterns(route_id, limit, cursor)
-        )
-
-    def _patterns(self, route_id: str, limit: int, cursor: str | None) -> dict[str, Any]:
         limit = _page_limit(limit)
         normalized_route = public_route_id(route_id.removeprefix(ROUTE_PREFIX))
         query = {"kind": "patterns", "route": normalized_route}
@@ -1800,14 +1844,6 @@ class ReferenceStore:
         from); with ``all_patterns`` the route's other patterns, such as the opposite
         direction across the road, are included with ``serves_stop`` false. Paged by route.
         """
-        key = (stop_id, limit, cursor, all_patterns)
-        return self._cached(
-            "lines", key, lambda: self._stop_lines(stop_id, limit, cursor, all_patterns)
-        )
-
-    def _stop_lines(
-        self, stop_id: str, limit: int, cursor: str | None, all_patterns: bool
-    ) -> dict[str, Any] | None:
         limit = _page_limit(limit)
         if limit > MAX_STOP_LINES_PAGE:
             raise ValueError("Line pages hold at most 50 routes")
