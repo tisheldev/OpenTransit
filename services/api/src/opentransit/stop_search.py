@@ -12,6 +12,7 @@ import unicodedata
 import weakref
 from array import array
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -323,6 +324,10 @@ _WORD_START = re.compile(r"(?<!\S)\S{1,2}")
 _LABEL_SEPARATOR = "\n"
 # Level-4 (substring) row lists computed on demand and kept for repeats.
 _SUPERSET_MEMO_ENTRIES = 64
+# Trigram-index row lists kept per token: a typeahead repeats every earlier word on each
+# keystroke, and the strict, folded and partial passes probe the same tokens. Bounded by
+# the row IDs held (4 bytes each), not by entries, since one common token lists every stop.
+_TOKEN_MEMO_ROWS = 1_000_000
 _FAR_PENALTY = 2
 _NO_ROWS = array("I")
 
@@ -605,6 +610,9 @@ class _SearchIndex:
         self._index_osm_localities(localities or [])
         self.connection = sqlite3.connect(":memory:", check_same_thread=False)
         self.lock = threading.Lock()
+        # Guarded by ``lock``, like the connection whose answers it keeps.
+        self._token_memo: OrderedDict[str, array] = OrderedDict()
+        self._token_memo_rows = 0
         self.connection.execute(
             "CREATE VIRTUAL TABLE labels USING fts5(candidate_index UNINDEXED, "
             "label, tokenize='trigram')"
@@ -719,21 +727,40 @@ class _SearchIndex:
             ).fetchall()
         return sorted(int(row[0]) for row in rows)
 
-    def _token_rows(self, token: str) -> set[int]:
+    def _token_rows(self, token: str) -> array:
+        """Ascending rows whose labels match ``token`` in the trigram index; hold ``lock``.
+
+        The in-memory index never changes, so a remembered answer is the answer.
+        """
+        memo = self._token_memo
+        rows = memo.get(token)
+        if rows is not None:
+            memo.move_to_end(token)
+            return rows
         escaped = token.replace('"', '""')
-        rows = self.connection.execute(
+        found = self.connection.execute(
             "SELECT DISTINCT candidate_index FROM labels WHERE label MATCH ?",
             (f'"{escaped}"',),
         )
-        return {int(row[0]) for row in rows}
+        rows = array("I", sorted({int(row[0]) for row in found}))
+        memo[token] = rows
+        self._token_memo_rows += len(rows)
+        while self._token_memo_rows > _TOKEN_MEMO_ROWS and len(memo) > 1:
+            self._token_memo_rows -= len(memo.popitem(last=False)[1])
+        return rows
 
     def matching_rows(self, query: str) -> list[int]:
         tokens = tuple(dict.fromkeys(token for token in query.split() if len(token) >= 3))
         if not tokens:
             return list(range(len(self.rows)))
         with self.lock:
-            matches = [self._token_rows(token) for token in tokens]
-        return sorted(set.intersection(*matches)) if matches else []
+            matches = sorted((self._token_rows(token) for token in tokens), key=len)
+        if len(matches) == 1:
+            return list(matches[0])
+        found = set(matches[0])
+        for rows in matches[1:]:
+            found.intersection_update(rows)
+        return sorted(found)
 
     def locality_for(self, query: str) -> _LocalityIntent | None:
         """The locality whose name is exactly the query, in Hebrew or folded Latin.
