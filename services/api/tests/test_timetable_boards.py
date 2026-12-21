@@ -46,11 +46,15 @@ START = datetime(2026, 10, 1, 5, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def empty_caches():
-    timetable._board_cache.clear()
-    timetable._detail_cache.clear()
+    def clear():
+        timetable._board_cache.clear()
+        timetable._detail_cache.clear()
+        timetable._valid_shapes.clear()
+        timetable._valid_shape_chars[0] = 0
+
+    clear()
     yield
-    timetable._board_cache.clear()
-    timetable._detail_cache.clear()
+    clear()
 
 
 def encode_polyline(points, precision=6):
@@ -133,6 +137,40 @@ def test_geometry_validation_rejects_exactly_what_the_decoder_rejects():
         assert raises_value_error(_require_valid_geometry, value) is expected, value
         rejected += expected
     assert 100 < rejected < len(values) - 100
+    # Again, now that the valid shapes are remembered: the same verdict for every value.
+    assert len(timetable._valid_shapes) > 100
+    for value in values:
+        expected = raises_value_error(geometry, value)
+        assert raises_value_error(_require_valid_geometry, value) is expected, value
+
+
+def test_remembered_shapes_are_keyed_on_text_and_precision_and_bounded(monkeypatch):
+    far = encode_polyline([(80.0, 170.0), (80.5, 170.5)], precision=6)
+    _require_valid_geometry({"points": far, "precision": 6})
+    assert (far, 6) in timetable._valid_shapes
+    # The same text is out of range at a coarser precision, and is still refused.
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            _require_valid_geometry({"points": far, "precision": 5})
+    assert list(timetable._valid_shapes) == [(far, 6)]
+
+    monkeypatch.setattr(timetable, "_SHAPE_MEMO_MAX_CHARS", 300)
+    monkeypatch.setattr(timetable, "_SHAPE_MEMO_MAX_SHAPE_CHARS", 120)
+    shapes = [
+        encode_polyline([(10.0 + step * 0.001 * index, 20.0) for step in range(12)])
+        for index in range(1, 12)
+    ]
+    for shape in shapes:
+        _require_valid_geometry({"points": shape})
+        assert timetable._valid_shape_chars[0] == sum(
+            len(key[0]) for key in timetable._valid_shapes
+        )
+        assert timetable._valid_shape_chars[0] <= 300
+    assert (shapes[-1], 6) in timetable._valid_shapes and (far, 6) not in timetable._valid_shapes
+    long_shape = encode_polyline([(10.0 + step * 0.01, 20.0) for step in range(40)])
+    assert len(long_shape) > 120
+    _require_valid_geometry({"points": long_shape})
+    assert (long_shape, 6) not in timetable._valid_shapes
 
 
 def test_dated_trip_id_dates_match_strptime_for_every_digit_pattern():

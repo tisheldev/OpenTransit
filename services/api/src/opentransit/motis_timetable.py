@@ -39,8 +39,13 @@ _JERUSALEM = ZoneInfo("Asia/Jerusalem")
 # Complete trip details (calls, shape) for GET /v1/trips: few and large.
 _DETAIL_CACHE_SIZE = 128
 _detail_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
-# Verified board records for departures: many and small (about 1 KiB each, see _BoardTrip).
-_BOARD_CACHE_SIZE = 16_384
+# Verified board records for departures: many and small. Measured on the busiest stop's
+# trips (38 calls each at the median): about 1.7 KiB a record plus the stop IDs, which
+# are interned and shared, so the full memo is about 14 MiB. One request can use at most
+# 32 MiB of engine trips (about 1,300 of them), so its own trips always fit.
+_BOARD_CACHE_SIZE = 8192
+# Stop times are handled in runs of this many between yields to the event loop.
+_BOARD_RUN = 128
 _board_cache: OrderedDict[tuple[str, str], _BoardTrip] = OrderedDict()
 _cache_lock = threading.RLock()
 # Engine requests one departures request keeps in flight (stop times, then trip lookups).
@@ -119,7 +124,7 @@ def _scheduled_clock(value: object) -> datetime | None:
     return parse_utc_instant(value)
 
 
-@lru_cache(maxsize=16_384)
+@lru_cache(maxsize=4096)
 def _dated_trip_id(engine_id: str) -> tuple[date, str, str]:
     """``parse_dated_trip_id`` of a trip a board has already seen (the same ones each poll)."""
     return parse_dated_trip_id(engine_id)
@@ -204,6 +209,34 @@ class _BoardTrip(NamedTuple):
 # Encoded polyline characters are 63 + a 6-bit part: 5 payload bits and a continuation flag.
 _POLYLINE_ALPHABET = bytes(range(63, 127))
 _POLYLINE_PARTS = bytes.maketrans(_POLYLINE_ALPHABET, bytes(range(64)))
+# Shapes already found valid, by their exact text and precision. Trips of one line share a
+# shape (about a third of a busy stop's trips have a shape of their own), and validity
+# depends on nothing else. Bounded by the text kept: 4 MiB in all, 256 KiB for one shape.
+_SHAPE_MEMO_MAX_CHARS = 4 * 1024 * 1024
+_SHAPE_MEMO_MAX_SHAPE_CHARS = 256 * 1024
+_valid_shapes: OrderedDict[tuple[str, int], None] = OrderedDict()
+_valid_shape_chars = [0]
+
+
+def _shape_is_known(key: tuple[str, int]) -> bool:
+    with _cache_lock:
+        if key not in _valid_shapes:
+            return False
+        _valid_shapes.move_to_end(key)
+        return True
+
+
+def _remember_shape(key: tuple[str, int]) -> None:
+    if len(key[0]) > _SHAPE_MEMO_MAX_SHAPE_CHARS:
+        return
+    with _cache_lock:
+        if key in _valid_shapes:
+            return
+        _valid_shapes[key] = None
+        _valid_shape_chars[0] += len(key[0])
+        while _valid_shape_chars[0] > _SHAPE_MEMO_MAX_CHARS:
+            evicted, _ = _valid_shapes.popitem(last=False)
+            _valid_shape_chars[0] -= len(evicted[0])
 
 
 def _require_valid_geometry(value: object) -> None:
@@ -225,6 +258,9 @@ def _require_valid_geometry(value: object) -> None:
     encoded = value["points"]
     if not isinstance(encoded, str) or len(encoded) > 1_000_000:
         raise ValueError("Invalid geometry length")
+    memo_key = (encoded, precision) if type(encoded) is str else None
+    if memo_key is not None and _shape_is_known(memo_key):
+        return
     data = encoded.encode("ascii")  # UnicodeEncodeError is a ValueError
     if data.translate(None, _POLYLINE_ALPHABET):
         raise ValueError("Invalid geometry character")
@@ -272,6 +308,8 @@ def _require_valid_geometry(value: object) -> None:
         raise ValueError("Invalid geometry coordinate")
     if positions < 2:
         raise ValueError("LineString needs at least two positions")
+    if memo_key is not None:
+        _remember_shape(memo_key)
 
 
 def _hydrate(profile, engine_id: str, body: object, *, detail: bool, response_bytes: int = 0):
@@ -925,7 +963,9 @@ async def departures(
             break
         steps, failure = [], None
         try:
-            for item in body["stopTimes"]:
+            for index, item in enumerate(body["stopTimes"], 1):
+                if not index % _BOARD_RUN:
+                    await asyncio.sleep(0)
                 wire = _wire_event(item, start_utc, end_utc)
                 if wire is None or (route_id is not None and _wire_route(item) != route_id):
                     continue
@@ -967,7 +1007,9 @@ async def departures(
             wire_event_count += count
             if wire_event_count > _DEPARTURES_MAX_EVENTS:
                 raise TimetableFailure("DATA_UNAVAILABLE", 503)
-            for item, wire in steps:
+            for index, (item, wire) in enumerate(steps, 1):
+                if not index % _BOARD_RUN:
+                    await asyncio.sleep(0)
                 engine_id = wire[1]
                 if engine_id not in settled:
                     # The first use of a trip is where its lookup was awaited before: charge
