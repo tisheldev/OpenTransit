@@ -9,6 +9,7 @@ import gc
 import gzip
 import importlib
 import re
+import tomllib
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,6 +93,23 @@ def test_image_keeps_idle_connections_longer_than_a_load_balancer():
     # The uvicorn CLI reads UVICORN_* variables, so commands that replace CMD keep it.
     assert UVICORN_CLI.context_settings.get("auto_envvar_prefix") == "UVICORN"
     assert any(param.name == "timeout_keep_alive" for param in UVICORN_CLI.params)
+
+
+def test_image_pins_the_http_parser_and_takes_the_faster_loop_on_linux_only():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    # By name, for every command that replaces CMD: installing httptools must not switch it.
+    assert re.search(r"^ENV UVICORN_HTTP=h11$", text, re.MULTILINE)
+    assert any(param.name == "http" for param in UVICORN_CLI.params)
+    assert not re.search(r"^ENV UVICORN_LOOP=", text, re.MULTILINE)  # auto: uvloop if present
+    project = tomllib.loads(DOCKERFILE.with_name("pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = project["project"]["dependencies"]
+    # No wheels for Windows: the marker keeps `uv sync --locked` working there.
+    assert [d for d in dependencies if d.startswith("uvloop")] == [
+        "uvloop>=0.24,<1; sys_platform == 'linux'"
+    ]
+    assert not any(d.startswith("httptools") for d in dependencies)
+    lock = DOCKERFILE.with_name("uv.lock").read_text(encoding="utf-8")
+    assert 'name = "uvloop"' in lock and 'name = "httptools"' not in lock
 
 
 class _Snapshot:

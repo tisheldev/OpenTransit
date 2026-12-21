@@ -94,8 +94,8 @@ def create_app(
     )
     app.state.rate_limiter = _rate_limiter(settings, rate_limit_clock)
     app.state.trusted_proxies = parse_trusted_proxies(settings.trusted_proxies)
-    # Inside SafeRequests: it sees each complete response, so bodies under the minimum stay
-    # uncompressed (outside, BaseHTTPMiddleware's chunked re-send defeats the size check).
+    # Inside SafeRequests: the compression headers (vary, content-encoding) then precede
+    # x-request-id and cache-control on the wire, which clients have always seen.
     app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_BYTES, compresslevel=GZIP_LEVEL)
     app.add_middleware(SafeRequests)
     include_routes(app, settings, clock)
