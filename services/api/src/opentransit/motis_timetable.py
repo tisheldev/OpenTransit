@@ -16,6 +16,7 @@ from collections import OrderedDict
 from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from typing import NamedTuple
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -102,12 +103,26 @@ def _stop_source_id(value: object) -> str:
     return value.removeprefix(_MOTIS_NAMESPACE)
 
 
+@lru_cache(maxsize=4096)
+def _clock_instant(value: str) -> datetime:
+    """``parse_utc_instant`` of an engine clock; a board repeats the same minutes many times."""
+    return parse_utc_instant(value)
+
+
 def _scheduled_clock(value: object) -> datetime | None:
     if value is None:
         return None
+    if type(value) is str:
+        return _clock_instant(value)
     if not isinstance(value, str):
         raise ValueError("Invalid scheduled engine clock")
     return parse_utc_instant(value)
+
+
+@lru_cache(maxsize=16_384)
+def _dated_trip_id(engine_id: str) -> tuple[date, str, str]:
+    """``parse_dated_trip_id`` of a trip a board has already seen (the same ones each poll)."""
+    return parse_dated_trip_id(engine_id)
 
 
 def _source_profile(reference, source_trip_id: str):
@@ -435,11 +450,26 @@ class _EngineRead(NamedTuple):
     size: int
 
 
+def _engine_url(client, path: str, params: dict[str, str]) -> httpx.URL:
+    """The URL the client itself builds for ``path`` and ``params``, parsed once, not three times.
+
+    The client joins a relative path to its base URL and then merges the encoded parameters,
+    parsing the URL at each step; the same raw path and query given at once yields the same
+    request for a fraction of the work, which matters with tens of engine requests per board.
+    """
+    base = client.base_url
+    if base.query:
+        return client.build_request("GET", path, params=params).url
+    target = f"{path.lstrip('/')}?{urlencode(params)}".encode("ascii")
+    return base.copy_with(raw_path=base.raw_path + target)
+
+
 async def _read_json(snapshot, path: str, params: dict, *, not_found: bool = False) -> _EngineRead:
     """Read one engine response without raising, so reads can run ahead of their use."""
     size = 0
     try:
-        async with snapshot.motis.client.stream("GET", path, params=params) as response:
+        client = snapshot.motis.client
+        async with client.stream("GET", _engine_url(client, path, params)) as response:
             if response.status_code == 404 and not_found:
                 raise TimetableFailure("NOT_FOUND", 404)
             response.raise_for_status()
@@ -521,7 +551,8 @@ async def trip_detail(snapshot, engine_id: str) -> dict | None:
     key = (snapshot.generation.id, engine_id)
     cached = _cache_get(_detail_cache, key)
     if cached is not None:
-        return cached
+        # The caller's own top level and calls, as when they were built per request.
+        return {**cached, "calls": [dict(call) for call in cached["calls"]]}
     try:
         service_date, _, source_id = parse_dated_trip_id(engine_id)
     except ValueError:
@@ -546,7 +577,7 @@ async def trip_detail(snapshot, engine_id: str) -> dict | None:
         raise TimetableFailure("ENGINE_INVALID_RESPONSE", 503) from None
     trip = _with_platforms(snapshot.reference, trip)
     _cache_put(_detail_cache, key, trip, _DETAIL_CACHE_SIZE)
-    return trip
+    return {**trip, "calls": [dict(call) for call in trip["calls"]]}
 
 
 class _LoadedTrip(NamedTuple):
@@ -751,7 +782,7 @@ def _wire_event(item: object, start_utc: datetime, end_utc: datetime):
     if not isinstance(engine_id, str):
         raise TimetableFailure("ENGINE_INVALID_RESPONSE", 503)
     try:
-        parse_dated_trip_id(engine_id)
+        _dated_trip_id(engine_id) if type(engine_id) is str else parse_dated_trip_id(engine_id)
     except ValueError:
         raise TimetableFailure("ENGINE_INVALID_RESPONSE", 503) from None
     if item.get("tripCancelled"):

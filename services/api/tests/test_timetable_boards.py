@@ -6,20 +6,27 @@ fixed outputs.
 """
 
 import asyncio
+import json
 import random
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 import pytest
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from test_motis_timetable import Ref, Snapshot, body_for, profile
 
 import opentransit.motis_timetable as timetable
+from opentransit.api.routes.timetable import _json_response
+from opentransit.api.schemas import Coverage, Metadata
 from opentransit.core.trip_calls import SourceCall, SourceProfile
 from opentransit.motis import geometry
 from opentransit.motis_timetable import (
     TimetableFailure,
     _board_events,
     _engine_boardable,
+    _engine_url,
     _hydrate,
     _pickup_allowed,
     _require_valid_geometry,
@@ -530,3 +537,304 @@ def test_trip_detail_is_memoized_per_generation_after_every_check():
     assert first == second == third
     assert engine.trip_requests == ["a", "a"]
     assert lookups == ["a", "a"]
+
+
+def test_a_memoized_trip_detail_cannot_be_changed_by_its_reader():
+    engine = Engine()
+
+    def public(trip):
+        return json.dumps(
+            {key: value for key, value in trip.items() if not key.startswith("_")},
+            sort_keys=True,
+        )
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(Ref(SOURCES), client)
+            first = await trip_detail(snapshot, TRIPS["a"])
+            kept = public(first)
+            first["calls"][0]["stopId"] = "changed"
+            first["calls"].pop()
+            first["headsign"] = "changed"
+            second = await trip_detail(snapshot, TRIPS["a"])
+            unchanged = public(second)
+            second["calls"][1]["platformCode"] = "changed"
+            return kept, unchanged, public(await trip_detail(snapshot, TRIPS["a"]))
+
+    kept, second, third = asyncio.run(run())
+    assert second == third == kept
+    assert engine.trip_requests == ["a"]
+
+
+# --- A station of two platforms: answers and failures in the sequential request order ------
+
+STATION_TRIPS = {name: f"20261001_08:00_mot60day_{name}" for name in ("p", "q", "r", "s", "t")}
+STATION_STOPS = {"station": [], "one": ["p", "q", "r"], "two": ["r", "s", "t"]}
+# The order in which the board asks the engine one request at a time. ``r`` calls at both
+# platforms in the same minute and is looked up once, at the first platform.
+STATION_ORDER = ["S:station", "S:one", "T:p", "T:q", "T:r", "S:two", "T:s", "T:t"]
+
+
+def station_source(name):
+    stops = [stop for stop, names in STATION_STOPS.items() if name in names]
+    rows = [(0, "origin", 28_800)]
+    rows += [(2 + 3 * index, stop, 29_400) for index, stop in enumerate(stops)]
+    rows.append((40, "destination", 30_000))
+    return SourceProfile(
+        name,
+        "service",
+        tuple(
+            SourceCall(name, "service", seq, ordinal, stop, at, at, 0, 0)
+            for ordinal, (seq, stop, at) in enumerate(rows)
+        ),
+    )
+
+
+STATION_SOURCES = {name: station_source(name) for name in STATION_TRIPS}
+
+
+class StationRef(Ref):
+    def stop_ref(self, _stop_id):
+        return {
+            "source_id": "station",
+            "platform_code": None,
+            "children": [
+                {"source_id": "one", "platform_code": "1"},
+                {"source_id": "two", "platform_code": None},
+            ],
+        }
+
+
+class StationEngine:
+    """``faults`` maps a request of ``STATION_ORDER`` to its outcome; ``delays`` to seconds."""
+
+    def __init__(self, faults=None, delays=None):
+        self.faults, self.delays, self.log = faults or {}, delays or {}, []
+
+    async def __call__(self, request):
+        if request.url.path.endswith("/stoptimes"):
+            stop = request.url.params["stopId"].removeprefix("mot60day_")
+            key = f"S:{stop}"
+            items = [
+                {
+                    "tripId": STATION_TRIPS[name],
+                    "realTime": False,
+                    "headsign": f"{name} at {stop}",
+                    "place": {
+                        "stopId": f"mot60day_{stop}",
+                        "scheduledDeparture": "2026-10-01T05:10:00Z",
+                        "platformCode": f"wire {stop}",
+                    },
+                }
+                for name in STATION_STOPS[stop]
+            ]
+            body = {"stopTimes": items}
+        else:
+            name = request.url.params["tripId"].rsplit("_", 1)[-1]
+            key = f"T:{name}"
+            body = body_for(STATION_SOURCES[name], STATION_TRIPS[name], SERVICE_DATE)
+        self.log.append(key)
+        await asyncio.sleep(self.delays.get(key, 0))
+        fault = self.faults.get(key)
+        if fault == "reset":
+            raise httpx.ReadError("reset", request=request)
+        if fault == "timeout":
+            raise httpx.ReadTimeout("timeout", request=request)
+        if fault == "malformed":
+            return httpx.Response(200, content=b'{"stopTimes": [')
+        if fault == "shape":
+            return httpx.Response(200, json={"other": True})
+        if fault is not None:
+            return httpx.Response(fault, json={"error": "x"})
+        return httpx.Response(200, json=body)
+
+
+def station_board(engine, limit=20):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(StationRef(STATION_SOURCES), client)
+            return await departures(snapshot, "mot:stop:station", START, 60, limit, None)
+
+    timetable._board_cache.clear()
+    return outcome(asyncio.run, run())
+
+
+def test_a_trip_seen_at_two_platforms_keeps_the_later_platform_wire_values():
+    engine = StationEngine()
+    result = station_board(engine)
+    assert sorted(engine.log) == sorted(STATION_ORDER)
+    shown = {(item["tripRef"][-1], item["stopId"]): item for item in result["items"]}
+    assert set(shown) == {
+        ("p", "mot:stop:one"),
+        ("q", "mot:stop:one"),
+        ("r", "mot:stop:one"),
+        ("r", "mot:stop:two"),
+        ("s", "mot:stop:two"),
+        ("t", "mot:stop:two"),
+    }
+    # Both of r's calls were written for platform one's stop-time, then again for two's.
+    assert shown["r", "mot:stop:one"]["headsign"] == "r at two"
+    assert shown["r", "mot:stop:two"]["headsign"] == "r at two"
+    assert shown["r", "mot:stop:one"]["platformCode"] == "1"
+    assert shown["r", "mot:stop:two"]["platformCode"] == "wire two"
+    assert shown["p", "mot:stop:one"]["headsign"] == "p at one"
+    assert shown["p", "mot:stop:one"]["platformCode"] == "wire one"
+
+
+STATION_FAULTS = (500, 404, "malformed", "shape", "reset", "timeout")
+
+
+def test_station_failures_resolve_in_request_order_not_completion_order():
+    single = {
+        (key, fault): station_board(StationEngine({key: fault}))
+        for key in STATION_ORDER
+        for fault in STATION_FAULTS
+    }
+    assert all(result[0] is TimetableFailure for result in single.values())
+    assert len(set(single.values())) >= 4
+    rng = random.Random(11)
+    pairs = [
+        (first, second)
+        for index, first in enumerate(STATION_ORDER)
+        for second in STATION_ORDER[index + 1 :]
+    ]
+    for first, second in pairs:
+        for first_fault in STATION_FAULTS:
+            second_fault = rng.choice(STATION_FAULTS)
+            # The earlier request answers last; its failure is still the one reported.
+            engine = StationEngine(
+                {first: first_fault, second: second_fault}, delays={first: 0.004}
+            )
+            assert station_board(engine) == single[first, first_fault], (first, second)
+
+
+def test_a_slow_request_does_not_change_the_station_board():
+    expected = station_board(StationEngine())
+    for key in STATION_ORDER:
+        assert station_board(StationEngine(delays={key: 0.01})) == expected, key
+
+
+def test_the_nearby_scan_asks_only_for_the_trips_it_shows():
+    async def run(engine, per_stop):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(StationRef(STATION_SOURCES), client)
+            return await next_departures(snapshot, "mot:stop:station", START, 60, per_stop)
+
+    # Every later trip fails, and is never asked for: nothing is looked up ahead of need.
+    failing = {f"T:{name}": 500 for name in "qrst"}
+    engine = StationEngine(failing)
+    result = asyncio.run(run(engine, 1))
+    assert [item["tripRef"] for item in result["departures"]] == [STATION_TRIPS["p"]]
+    assert result["complete"] is True
+    assert [key for key in engine.log if key.startswith("T:")] == ["T:p"]
+
+    timetable._board_cache.clear()
+    engine = StationEngine({"T:s": 404})
+    assert outcome(asyncio.run, run(engine, 5)) == (TimetableFailure, "NOT_FOUND", 404)
+    assert [key for key in engine.log if key.startswith("T:")] == ["T:p", "T:q", "T:r", "T:s"]
+
+    timetable._board_cache.clear()
+    engine = StationEngine({"S:two": 500, "T:p": 404})
+    assert (
+        outcome(asyncio.run, run(engine, 5))[1:] == station_board(StationEngine({"S:two": 500}))[1:]
+    )
+    assert [key for key in engine.log if key.startswith("T:")] == []
+
+
+# --- Response encoding --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": [{"a": 1, "b": None, "c": 1e-05, "d": [1.5, "ש", True]}], "page": {"n": None}},
+        {"data": {"_private": 1, "nested": {"_sa_instance_state": 1, "kept": 2}}},
+        {"data": {"text": '"_sa is only text here'}},
+        {"data": {"when": datetime(2026, 11, 15, 8, 0, 0, 123456, tzinfo=UTC)}},
+        {"data": {"day": date(2026, 11, 15), "pair": (1, 2), "set": {3}}},
+        {"data": [{"near": 32.0755 + 1e-10, "radiusMeters": 400.0, "big": 10**30}]},
+        {"data": {1: "integer key", "x": Decimal("1.50"), "raw": b"bytes"}},
+    ],
+)
+def test_response_encoding_equals_the_encoder_for_every_value_it_may_meet(payload):
+    meta = Metadata(
+        requestId="0" * 32,
+        generationId="g",
+        generatedAt=datetime(2026, 11, 15, 8, 0, 0, 123456, tzinfo=UTC),
+        dataBuiltAt=datetime(2026, 11, 14, 22, tzinfo=UTC),
+        mode="fixture",
+        coverage=Coverage(
+            start=datetime(2026, 11, 14, tzinfo=UTC), until=datetime(2026, 12, 14, tzinfo=UTC)
+        ),
+        freshness="current",
+        warnings=[],
+    )
+    expected = JSONResponse(jsonable_encoder({**payload, "meta": meta}))
+    actual = _json_response(payload, meta)
+    assert actual.body == expected.body
+    assert actual.raw_headers == expected.raw_headers
+
+
+def test_response_encoding_refuses_a_non_finite_number_as_before():
+    with pytest.raises(ValueError):
+        JSONResponse(jsonable_encoder({"data": float("nan")}))
+    with pytest.raises(ValueError):
+        _json_response({"data": float("nan")}, {})
+
+
+# --- Engine requests ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://engine",
+        "http://engine/",
+        "http://127.0.0.1:8080",
+        "http://engine/prefix",
+        "http://engine/a/b/",
+        "http://engine/?fixed=1",
+        "http://[::1]:8080/x",
+    ],
+)
+def test_the_prebuilt_engine_url_is_the_request_the_client_builds(base_url):
+    cases = [
+        ("/api/v6/trip", {"tripId": "20261001_08:00_mot60day_trip", "detailedLegs": "true"}),
+        ("/api/v6/stoptimes", {"stopId": "mot60day_1", "time": "2026-10-01T05:00:00Z", "n": "1"}),
+        ("api/v6/trip", {"tripId": "a b+c/d?e#f&g=h%i:j;k,l@m$n'o(p)q*r!s~t"}),
+        ("/api/v6/trip", {"tripId": "קו 5 → é", "empty": ""}),
+        ("/api/v6/trip", {"tripId": "%3A%zz %25", "x": '"<>[]{}|^`'}),
+    ]
+
+    async def run():
+        seen = []
+
+        def handler(request):
+            seen.append(
+                (
+                    str(request.url),
+                    request.url.raw_path,
+                    sorted(request.headers.raw),
+                    request.extensions,
+                )
+            )
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(
+            base_url=base_url, timeout=1.2, transport=httpx.MockTransport(handler)
+        ) as client:
+            for path, params in cases:
+                await client.get(path, params=params)
+                await client.get(_engine_url(client, path, params))
+        return seen
+
+    seen = asyncio.run(run())
+    assert len(seen) == 10
+    for built, prebuilt in zip(seen[::2], seen[1::2], strict=True):
+        assert prebuilt == built
