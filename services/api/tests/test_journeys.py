@@ -196,3 +196,15 @@ def test_body_limit_without_content_length(client_factory):
     with client_factory(lambda r: pytest.fail("Oversized query reached engine")) as c:
         response = c.post("/v1/journeys", content=iter([b"x" * 8000] * 3))
     assert response.status_code == 413
+
+
+def test_engine_is_asked_for_an_uncompressed_body(client_factory, query, engine_route):
+    seen = []
+
+    def engine(request):
+        seen.append((request.url.path, request.headers.get("accept-encoding")))
+        return httpx.Response(200, json=engine_route)
+
+    with client_factory(engine) as client:
+        assert client.post("/v1/journeys", json=query).status_code == 200
+    assert seen[-1] == ("/api/v6/plan", "identity")

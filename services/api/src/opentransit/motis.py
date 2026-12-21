@@ -53,6 +53,9 @@ MODE_MAP = {
     "WALK": "walk",
 }
 RANKING_POLICY = "motis-v2.11.2-feasible-engine-order-v1"
+# Asked for a compressed body the engine gzips it and the client inflates it, on one shared
+# CPU over loopback. The decoded body is the same either way.
+_UNCOMPRESSED = {"Accept-Encoding": "identity"}
 TRANSIT_MODE_MAP = {
     "bus": ("BUS", "COACH"),
     "rail": ("HIGHSPEED_RAIL", "LONG_DISTANCE", "NIGHT_RAIL", "REGIONAL_RAIL", "SUBURBAN"),
@@ -688,7 +691,7 @@ class MotisClient:
             "language": language,
         }
         try:
-            response = await self.client.get("/api/v6/plan", params=params)
+            response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
             direct = response.json()["direct"]
             if not isinstance(direct, list):
@@ -758,7 +761,7 @@ class MotisClient:
         excluded = set(query.exclude_trip_refs)
         warnings: list[str] = []
         try:
-            response = await self.client.get("/api/v6/plan", params=params)
+            response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
             body = response.json()
             candidates = body["itineraries"]
