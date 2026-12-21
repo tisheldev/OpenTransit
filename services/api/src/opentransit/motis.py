@@ -13,6 +13,7 @@ from functools import lru_cache
 
 import httpx
 from pydantic import TypeAdapter
+from pydantic_core import from_json
 
 from opentransit.api.schemas import (
     Boarding,
@@ -57,6 +58,23 @@ RANKING_POLICY = "motis-v2.11.2-feasible-engine-order-v1"
 # Asked for a compressed body the engine gzips it and the client inflates it, on one shared
 # CPU over loopback. The decoded body is the same either way.
 _UNCOMPRESSED = {"Accept-Encoding": "identity"}
+
+
+def _plan_body(response: httpx.Response) -> object:
+    """response.json() for a plan body, about twice as fast on a 100 KB answer.
+
+    Where both parsers accept a body they build equal values (same types, float bits and
+    key order). This one refuses some bodies json accepts (a lone surrogate escape, UTF-16,
+    nesting over 200 deep) and raises ValueError for them, so json then decides, as it
+    did, what the body is or how it fails.
+    """
+    content = response.content
+    try:
+        return from_json(content, allow_partial=False)
+    except ValueError:
+        return json.loads(content)
+
+
 TRANSIT_MODE_MAP = {
     "bus": ("BUS", "COACH"),
     "rail": ("HIGHSPEED_RAIL", "LONG_DISTANCE", "NIGHT_RAIL", "REGIONAL_RAIL", "SUBURBAN"),
@@ -747,7 +765,7 @@ class MotisClient:
         try:
             response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
-            direct = response.json()["direct"]
+            direct = _plan_body(response)["direct"]
             if not isinstance(direct, list):
                 raise ValueError("Invalid direct list")
             return direct
@@ -817,7 +835,7 @@ class MotisClient:
         try:
             response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
-            body = response.json()
+            body = _plan_body(response)
             candidates = body["itineraries"]
             direct = body["direct"]
             if not isinstance(candidates, list) or not isinstance(direct, list):
