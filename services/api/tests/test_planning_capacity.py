@@ -80,7 +80,9 @@ def test_cancelled_request_releases_capacity(manifest, query):
                 await asyncio.wait_for(occupied.wait(), 1)
                 request.cancel()
                 await asyncio.gather(request, return_exceptions=True)
-                await asyncio.wait_for(cancelled.wait(), 1)
+                # The engine call itself is left to finish (opentransit.engine_transport):
+                # interrupting it could strand its pooled connection. The permit is free.
+                assert not cancelled.is_set()
                 assert app.state.planning_semaphore._value == 16
                 release.set()
                 assert (await client.post("/v1/journeys", json=query)).status_code == 200

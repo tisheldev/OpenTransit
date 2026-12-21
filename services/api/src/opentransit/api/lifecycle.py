@@ -19,6 +19,7 @@ from opentransit.api.log import LOG
 from opentransit.build.activation import read_binding
 from opentransit.config import Settings
 from opentransit.core.artifacts import ArtifactDigests, verify_address_composite
+from opentransit.engine_transport import detached
 from opentransit.motis import MotisClient
 from opentransit.runtime import AddressProviderBinding, RuntimeSnapshot, capture_snapshot
 from opentransit.search_readiness import (
@@ -70,14 +71,14 @@ async def _load_address_provider(
     client = httpx.AsyncClient(
         base_url=photon_url,
         timeout=settings.engine_timeout_seconds,
-        transport=transport,
+        transport=detached(transport),
         trust_env=False,
         follow_redirects=False,
     )
     admin = httpx.AsyncClient(
         base_url=photon_admin_url,
         timeout=settings.engine_timeout_seconds,
-        transport=transport,
+        transport=detached(transport),
         trust_env=False,
         follow_redirects=False,
     )
@@ -431,7 +432,7 @@ def make_lifespan(settings: Settings, transport, clock, signal_installer):
                 client = httpx.AsyncClient(
                     base_url=binding.engine_origin,
                     timeout=settings.engine_timeout_seconds,
-                    transport=transport,
+                    transport=detached(transport),
                     trust_env=False,
                     follow_redirects=False,
                 )
@@ -568,7 +569,7 @@ def make_lifespan(settings: Settings, transport, clock, signal_installer):
         async with httpx.AsyncClient(
             base_url=settings.motis_url,
             timeout=settings.engine_timeout_seconds,
-            transport=transport,
+            transport=detached(transport),
             trust_env=False,
             follow_redirects=False,
         ) as client:
