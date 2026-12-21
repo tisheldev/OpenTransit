@@ -828,7 +828,14 @@ class _ReadAhead:
         self._starting = True
         entry.task = task = asyncio.create_task(self._run(entry))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled():
+            # A read nobody took may have failed in a way that is not a mapped engine
+            # failure; taking it raises that in turn, leaving it is not an error to log.
+            task.exception()
 
     async def _run(self, entry: _Ahead):
         self._starting = False

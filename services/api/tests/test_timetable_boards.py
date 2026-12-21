@@ -6,6 +6,7 @@ fixed outputs.
 """
 
 import asyncio
+import gc
 import json
 import random
 from datetime import UTC, date, datetime, timedelta
@@ -814,6 +815,38 @@ def test_station_reads_run_ahead_within_the_bound_and_in_turn_without_a_free_lan
     assert asyncio.run(scan(free, 0)) == alone
     assert 1 < free.peak <= 4
     assert sorted(free.log) == sorted(busy.log)
+
+
+def test_a_read_ahead_that_breaks_is_raised_in_its_turn_or_dropped_quietly():
+    async def run(take_second):
+        reported = []
+        asyncio.get_running_loop().set_exception_handler(
+            lambda loop, context: reported.append(context)
+        )
+
+        async def fine():
+            await asyncio.sleep(0.01)
+            return "first"
+
+        async def broken():
+            raise RuntimeError("not a mapped engine failure")
+
+        ahead = timetable._ReadAhead(asyncio.Semaphore(3))
+        first, second = ahead.add([fine, broken])
+        try:
+            assert await ahead.take(first) == "first"
+            if take_second:
+                with pytest.raises(RuntimeError):
+                    await ahead.take(second)
+        finally:
+            await ahead.close()
+        del ahead, first, second
+        gc.collect()
+        await asyncio.sleep(0)
+        return reported
+
+    assert asyncio.run(run(True)) == []
+    assert asyncio.run(run(False)) == []
 
 
 def test_a_slow_request_does_not_change_the_station_board():
