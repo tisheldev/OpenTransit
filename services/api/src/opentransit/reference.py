@@ -329,11 +329,34 @@ def attested_integrity_sha256(entry: object) -> str | None:
     return sha256
 
 
-def _content_hash(connection: sqlite3.Connection, schema_version: int | None = None) -> str:
+def content_check_record(sha256: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    """What a passed content identity check of the bytes with ``sha256`` attests.
+
+    The recorded identity, the schema whose table set it covers and this code's timing
+    policy, which the identity hashes in: a verifier running other rules records another
+    policy, and its record then matches nothing here.
+    """
+    return {
+        "check": "content-sha256",
+        "sha256": sha256,
+        "contentSha256": metadata.get("contentSha256"),
+        "schemaVersion": metadata.get("schemaVersion"),
+        "timingPolicy": _timing_policy(),
+    }
+
+
+def _content_hash(
+    connection: sqlite3.Connection, schema_version: int | None = None, *, rendered: bool = False
+) -> str:
     """Content identity under the rules of ``schema_version`` (default: the file's own).
 
     A file is always hashed by the version it records, never recomputed with a newer
     table set: a schema-2 file has no locality tables and no locality provenance.
+
+    The identity is the SHA-256 of one compact JSON array per row (Python ``json``, no ASCII
+    escaping) in full-column order. ``rendered`` lets SQLite render the eligible tables'
+    rows instead (``_sqlite_rendered_lines``); only verification uses it, and it never
+    decides alone (``_content_matches``). The build always hashes the Python rendering.
     """
     if schema_version is None:
         recorded = connection.execute(
@@ -346,14 +369,20 @@ def _content_hash(connection: sqlite3.Connection, schema_version: int | None = N
     digest.update(json.dumps(_timing_policy(), sort_keys=True, separators=(",", ":")).encode())
     digest.update(b"\n")
     for table in tables_for_schema(schema_version):
-        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+        info = connection.execute(f"PRAGMA table_info({table})").fetchall()
+        columns = [row[1] for row in info]
         if not columns:
             raise ValueError(f"Reference database lacks its schema {schema_version} table {table}")
         order = ", ".join(f'"{name}"' for name in columns)
-        for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}'):
-            digest.update(
-                json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")).encode()
+        if rendered and _sqlite_renders_table(connection, table, info):
+            cursor = connection.execute(
+                f'SELECT json_array({order}) || char(10) FROM "{table}" ORDER BY {order}'
             )
+            while rows := cursor.fetchmany(4096):
+                digest.update("".join([row[0] for row in rows]).encode())
+            continue
+        for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}'):
+            digest.update(_ROW_JSON(tuple(row)).encode())
             digest.update(b"\n")
     if schema_version >= 3:
         # Locality provenance (OSM PBF and context hashes) is part of the content identity;
@@ -364,6 +393,97 @@ def _content_hash(connection: sqlite3.Connection, schema_version: int | None = N
         if provenance is not None:
             digest.update(LOCALITY_PROVENANCE_KEY.encode() + b"\n" + provenance[0].encode() + b"\n")
     return digest.hexdigest()
+
+
+# What json.dumps(row, ensure_ascii=False, separators=(",", ":")) runs, built once: dumps
+# constructs this same encoder on every call when given non-default arguments.
+_ROW_JSON = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
+def _content_matches(connection: sqlite3.Connection, schema_version: int, expected: object) -> bool:
+    """Whether the content identity equals ``expected``, preferring the SQLite rendering.
+
+    Startup verification spends most of its time turning rows into Python objects and JSON
+    (about a minute on one core for the national reference; SQLite renders the same bytes
+    about 2.5 times faster). A rendered digest that equals ``expected`` proves the Python
+    rendering does too: SHA-256 is collision resistant and both renderings are injective
+    JSON of the same rows in the same order, so equal byte streams mean equal rows and
+    equal bytes. Any other outcome (a mismatch, an SQLite error such as a BLOB value) is
+    decided by the Python rendering alone, so the verdict is always the reference rule's.
+    """
+    if _sqlite_json_agrees():
+        try:
+            if _content_hash(connection, schema_version, rendered=True) == expected:
+                return True
+        except sqlite3.Error:
+            pass
+    return _content_hash(connection, schema_version) == expected
+
+
+_SQLITE_JSON_AGREES: bool | None = None
+
+
+def _sqlite_json_agrees() -> bool:
+    """Self-test: SQLite's json_array renders the value kinds it is used for like Python.
+
+    Every ASCII character (each control character and quote/backslash escape lives there;
+    both leave all other characters verbatim), non-ASCII samples, the int64 extremes and
+    NULL. A linked SQLite that renders differently disables the SQLite path instead of
+    making every startup hash twice.
+    """
+    global _SQLITE_JSON_AGREES
+    if _SQLITE_JSON_AGREES is None:
+        text = "".join(map(chr, range(128))) + "é\u05d0\u2028\u2029\ufeff\U0001f68c"
+        values = (text, -(2**63), 2**63 - 1, 0, None)
+        try:
+            probe = sqlite3.connect(":memory:")
+            try:
+                rendered = probe.execute("SELECT json_array(?, ?, ?, ?, ?)", values).fetchone()[0]
+            finally:
+                probe.close()
+            _SQLITE_JSON_AGREES = rendered == _ROW_JSON(values)
+        except sqlite3.Error:
+            _SQLITE_JSON_AGREES = False
+    return _SQLITE_JSON_AGREES
+
+
+def _column_affinity(declared: str) -> str:
+    """SQLite's column affinity for a declared type (datatype3.html, section 3.1)."""
+    declared = declared.upper()
+    if "INT" in declared:
+        return "integer"
+    if "CHAR" in declared or "CLOB" in declared or "TEXT" in declared:
+        return "text"
+    if "BLOB" in declared or not declared:
+        return "blob"
+    if "REAL" in declared or "FLOA" in declared or "DOUB" in declared:
+        return "real"
+    return "numeric"
+
+
+def _sqlite_renders_table(connection: sqlite3.Connection, table: str, info: list) -> bool:
+    """Whether json_array renders every row of ``table`` exactly like ``_ROW_JSON``.
+
+    It does for integers, NULLs and text (``_sqlite_json_agrees``), but formats reals with
+    15 significant digits where Python uses the shortest round trip. So no REAL may occur:
+    a REAL-affinity column rules the table out; a text-affinity column cannot hold one
+    (numbers stored there become text); for every other column ``sum()`` stays an integer
+    (or NULL) only if each value is an integer or NULL, and any other value, overflow or
+    error rules the table out too.
+    """
+    affinities = {row[1]: _column_affinity(row[2] or "") for row in info}
+    if "real" in affinities.values():
+        return False
+    checked = [name for name, affinity in affinities.items() if affinity != "text"]
+    if not checked:
+        return True
+    try:
+        kinds = connection.execute(
+            "SELECT " + ", ".join(f'typeof(sum("{name}"))' for name in checked) + f' FROM "{table}"'
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return all(kind in {"integer", "null"} for kind in kinds)
 
 
 def _timing_policy() -> dict[str, Any]:
@@ -1057,6 +1177,8 @@ class ReferenceStore:
         cursor_generation_id: str | None = None,
         integrity_attested_sha256: str | None = None,
         digests: ArtifactDigests | None = None,
+        content_attestation: object = None,
+        serving: bool = True,
     ) -> None:
         """Open and verify a reference database.
 
@@ -1067,6 +1189,17 @@ class ReferenceStore:
         (``attested_integrity_sha256``). Identical bytes cannot fail a check they passed,
         so any corruption or tampering since then changes the digest and is refused here.
         ``digests`` reuses a digest already computed during the same startup.
+
+        The content identity check (``contentSha256`` recomputed from every row, about a
+        minute on one core) runs unless ``content_attestation`` is a ``content_check``
+        record that equals the one this store would write for the same bytes: same file
+        SHA-256 (computed here, through ``digests``, in this process), same recorded content
+        identity, schema and timing policy. The verifier writes that record into its probe
+        report after running the full check on those bytes, so the same check is not run
+        twice on identical bytes in one task startup. Anything else runs the full check.
+
+        ``serving=False`` opens the store for verification only: metadata and every check
+        above, but none of the serving indexes; such a store answers no queries.
         """
         self.path = Path(path)
         if not self.path.is_file():
@@ -1112,13 +1245,26 @@ class ReferenceStore:
             # no sqlite3.Row object is built per row of the full ordered scan. No startup
             # saving was measurable on oct1b (api-startup-integrity-20261002-01.json).
             connection.row_factory = None
-            if _content_hash(connection, schema_version) != values.get("contentSha256"):
-                raise ValueError("Reference database content verification failed")
-            self._translation_index = {
-                pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
-            }
-            self._stop_refs = self._load_stop_refs(connection)
-            self._stop_facets = load_stop_facets(connection, route_type_mode)
+            # The record binds the digest of the bytes opened here; without a startup's
+            # digests or an attestation to check, no extra full read is spent on it.
+            record = None
+            if digests is not None or content_attestation is not None:
+                digests = ArtifactDigests() if digests is None else digests
+                record = content_check_record(digests.sha256(self.path), values)
+            if record is not None and content_attestation == record:
+                self.content_verification = "probe-attested"
+                self.content_check = None
+            else:
+                if not _content_matches(connection, schema_version, values.get("contentSha256")):
+                    raise ValueError("Reference database content verification failed")
+                self.content_verification = "content-hash"
+                self.content_check = record
+            if serving:
+                self._translation_index = {
+                    pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
+                }
+                self._stop_refs = self._load_stop_refs(connection)
+                self._stop_facets = load_stop_facets(connection, route_type_mode)
         finally:
             connection.close()
         # A composed public generation can reuse these immutable bytes. Verify

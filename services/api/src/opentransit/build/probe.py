@@ -260,18 +260,23 @@ async def probe_generation(
         if not isinstance(component_id, str) or not component_id:
             raise ValueError("A composed generation must identify its schedule component")
         # The reference digest was just compared with the manifest; an attested build-time
-        # integrity check of those bytes replaces the repeated full check.
+        # integrity check of those bytes replaces the repeated full check. The content
+        # identity check runs in full here; its record lets the API, which hashes the same
+        # bytes again, skip repeating it (``ReferenceStore``). Nothing is queried here, so
+        # no serving index is built.
         reference = ReferenceStore(
             generation_dir / "reference.sqlite",
             component_id,
             cursor_generation_id=generation.id,
             integrity_attested_sha256=attested_integrity_sha256(manifest["artifacts"]["reference"]),
             digests=digests,
+            serving=False,
         )
         if reference.metadata.counts != manifest["artifacts"]["reference"]["counts"]:
             raise ValueError("Reference counts differ from the manifest")
         report.update(verified)
         report["referenceCounts"] = reference.metadata.counts
+        report["referenceContentCheck"] = reference.content_check
         if not 0 <= count_drop_limit <= 1:
             raise ValueError("count_drop_limit must be between zero and one")
         if active_dir is not None:
