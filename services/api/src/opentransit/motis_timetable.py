@@ -12,9 +12,9 @@ import sqlite3
 import sys
 import threading
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import UTC, date, datetime, time, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import NamedTuple
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -48,7 +48,8 @@ _BOARD_CACHE_SIZE = 8192
 _BOARD_RUN = 128
 _board_cache: OrderedDict[tuple[str, str], _BoardTrip] = OrderedDict()
 _cache_lock = threading.RLock()
-# Engine requests one departures request keeps in flight (stop times, then trip lookups).
+# Engine requests one departures request keeps in flight: the one whose turn it is and
+# the ones read ahead of it (see _ReadAhead).
 _DEPARTURES_ENGINE_CONCURRENCY = 4
 _DEPARTURES_MAX_EVENTS = 10_000
 _ENGINE_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
@@ -770,28 +771,104 @@ def _stop_times_params(source_stop_id: str, start_utc: datetime, horizon: int) -
 
 
 async def _read_stop_times(
-    snapshot, stop_ids: list[str], start_utc: datetime, horizon: int, slots: asyncio.Semaphore
-) -> list[_EngineRead]:
-    """The engine's stop times for every stop of a scope, read concurrently, in scope order.
+    snapshot, source_stop_id: str, start_utc: datetime, horizon: int
+) -> _EngineRead:
+    return await _read_json(
+        snapshot, "/api/v6/stoptimes", _stop_times_params(source_stop_id, start_utc, horizon)
+    )
 
-    The reads are independent queries; their failures and bytes are applied by the caller in
-    scope order (see ``_settle``), as when they were sent one after another.
+
+class _Ahead:
+    """One engine read of a board: waiting, in flight ahead of its turn, or taken."""
+
+    __slots__ = ("read", "started", "taken", "task")
+
+    def __init__(self, read):
+        self.read = read
+        self.started = False
+        self.taken = False
+        self.task: asyncio.Task | None = None
+
+
+class _ReadAhead:
+    """Engine reads of one board, issued ahead of their turn into lanes nobody is using.
+
+    A board consumes its reads in a fixed order: each stop's times, then that stop's trips.
+    ``take`` gives the next one's result. A read already in flight is awaited; one that is
+    not is made right then, whatever the lanes hold, so the read whose turn it is never
+    waits and every result is known no later than when the reads ran one after another.
+    Nothing is awaited before its turn, so a read that fails or hangs after the first failure
+    cannot change or delay the answer. A lane is used only while it is free and nobody is
+    waiting for it.
     """
 
-    async def read(source_stop_id: str) -> _EngineRead:
-        try:
-            async with slots:
-                return await _read_json(
-                    snapshot,
-                    "/api/v6/stoptimes",
-                    _stop_times_params(source_stop_id, start_utc, horizon),
-                )
-        except Exception as exc:
-            return _EngineRead(None, exc, 0)
+    def __init__(self, lanes: asyncio.Semaphore):
+        self._lanes = lanes
+        self._waiting: deque[_Ahead] = deque()
+        self._tasks: set[asyncio.Task] = set()
+        self._starting = False
 
-    if len(stop_ids) == 1:
-        return [await read(stop_ids[0])]
-    return list(await asyncio.gather(*(read(source_stop_id) for source_stop_id in stop_ids)))
+    def add(self, reads: list, *, first: bool = False) -> list[_Ahead]:
+        """Queue reads in the order they will be taken; ``first`` puts them before the rest."""
+        entries = [_Ahead(read) for read in reads]
+        if first:
+            self._waiting.extendleft(reversed(entries))
+        else:
+            self._waiting.extend(entries)
+        self._start()
+        return entries
+
+    def _start(self) -> None:
+        waiting = self._waiting
+        while waiting and waiting[0].taken:
+            waiting.popleft()
+        if not waiting or self._starting or self._lanes.locked():
+            return
+        entry = waiting.popleft()
+        self._starting = True
+        entry.task = task = asyncio.create_task(self._run(entry))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _run(self, entry: _Ahead):
+        self._starting = False
+        if entry.taken:
+            self._start()
+            return None
+        if self._lanes.locked():
+            # The lane went to someone else before this could use it.
+            entry.task = None
+            self._waiting.appendleft(entry)
+            return None
+        await self._lanes.acquire()  # Free and unclaimed: returns at once.
+        entry.started = True
+        self._start()
+        try:
+            return await entry.read()
+        finally:
+            self._lanes.release()
+            self._start()
+
+    async def take(self, entry: _Ahead):
+        if entry.started:
+            return await entry.task
+        entry.taken = True
+        if entry.task is not None:
+            entry.task.cancel()
+            self._starting = False
+        self._start()
+        try:
+            return await entry.read()
+        finally:
+            self._start()
+
+    async def close(self) -> None:
+        self._waiting.clear()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _stop_times_items(read: _EngineRead, budget: dict[str, int]) -> list:
@@ -894,12 +971,6 @@ def _board_events(trip: _BoardTrip, item: dict, wire, stop_ids, platform_codes) 
     return resolved
 
 
-async def _stop_workers(workers: list[asyncio.Task]) -> None:
-    for worker in workers:
-        worker.cancel()
-    await asyncio.gather(*workers, return_exceptions=True)
-
-
 async def departures(
     snapshot,
     stop_ref: str,
@@ -944,69 +1015,56 @@ async def departures(
     if after is not None and len(after) != 4:
         raise InvalidDepartureCursor("Invalid departure cursor position")
     generation_id = snapshot.generation.id
-    slots = asyncio.Semaphore(_DEPARTURES_ENGINE_CONCURRENCY)
-    reads = await _read_stop_times(snapshot, stop_ids, start_utc, horizon, slots)
-
-    # Plan: validate the stop times (pure checks) up to the first response or item that
-    # fails, so the lookups of trips that are not memoized can start before the ordered
-    # walk below reaches them. The walk raises that failure at its original position.
-    plans: list[tuple[int | None, list, Exception | None]] = []
-    trips: dict[str, _BoardTrip | asyncio.Future] = {}
-    missing: list[str] = []
-    loop = asyncio.get_running_loop()
-    for read in reads:
-        if read.error is not None:
-            break
-        body = read.body
-        if not isinstance(body, dict) or not isinstance(body.get("stopTimes"), list):
-            plans.append((None, [], TimetableFailure("ENGINE_INVALID_RESPONSE", 503)))
-            break
-        steps, failure = [], None
-        try:
-            for index, item in enumerate(body["stopTimes"], 1):
-                if not index % _BOARD_RUN:
-                    await asyncio.sleep(0)
-                wire = _wire_event(item, start_utc, end_utc)
-                if wire is None or (route_id is not None and _wire_route(item) != route_id):
-                    continue
-                engine_id = wire[1]
-                if engine_id not in trips:
-                    known = _cache_get(_board_cache, (generation_id, engine_id))
-                    if known is None:
-                        known = loop.create_future()
-                        missing.append(engine_id)
-                    trips[engine_id] = known
-                steps.append((item, wire))
-        except Exception as exc:
-            failure = exc
-        plans.append((len(body["stopTimes"]), steps, failure))
-        if failure is not None:
-            break
-
-    queue = iter(missing)
-
-    async def load_missing() -> None:
-        for engine_id in queue:
-            loaded = await _load_board_trip(snapshot, engine_id)
-            if not trips[engine_id].done():
-                trips[engine_id].set_result(loaded)
-
-    workers = [
-        asyncio.create_task(load_missing())
-        for _ in range(min(_DEPARTURES_ENGINE_CONCURRENCY, len(missing)))
-    ]
+    ahead = _ReadAhead(asyncio.Semaphore(_DEPARTURES_ENGINE_CONCURRENCY - 1))
+    reads = ahead.add(
+        [
+            partial(_read_stop_times, snapshot, source_stop_id, start_utc, horizon)
+            for source_stop_id in stop_ids
+        ]
+    )
     events: dict[tuple, dict] = {}
+    # A trip of the window: its memoized record, or None until its lookup is taken.
+    trips: dict[str, _BoardTrip | None] = {}
     settled: set[str] = set()
     wire_event_count = 0
     byte_budget = {"bytes": 0}
     try:
-        for read, (count, steps, failure) in zip(reads, plans, strict=False):
-            _settle(read.size, read.error, byte_budget)
-            if count is None:
-                raise failure
-            wire_event_count += count
+        for entry in reads:
+            wire_items = _stop_times_items(await ahead.take(entry), byte_budget)
+            wire_event_count += len(wire_items)
             if wire_event_count > _DEPARTURES_MAX_EVENTS:
                 raise TimetableFailure("DATA_UNAVAILABLE", 503)
+            # Validate this stop's times (pure checks) up to the first one that fails, so
+            # the lookups of its trips that are not memoized can run ahead of the ordered
+            # walk below. The walk raises that failure where it was raised before: after
+            # the trips of the stop times in front of it.
+            steps, missing, failure = [], [], None
+            try:
+                for index, item in enumerate(wire_items, 1):
+                    if not index % _BOARD_RUN:
+                        await asyncio.sleep(0)
+                    wire = _wire_event(item, start_utc, end_utc)
+                    if wire is None or (route_id is not None and _wire_route(item) != route_id):
+                        continue
+                    engine_id = wire[1]
+                    if engine_id not in trips:
+                        known = _cache_get(_board_cache, (generation_id, engine_id))
+                        if known is None:
+                            missing.append(engine_id)
+                        trips[engine_id] = known
+                    steps.append((item, wire))
+            except Exception as exc:
+                failure = exc
+            lookups = dict(
+                zip(
+                    missing,
+                    ahead.add(
+                        [partial(_load_board_trip, snapshot, engine_id) for engine_id in missing],
+                        first=True,
+                    ),
+                    strict=True,
+                )
+            )
             for index, (item, wire) in enumerate(steps, 1):
                 if not index % _BOARD_RUN:
                     await asyncio.sleep(0)
@@ -1015,12 +1073,12 @@ async def departures(
                     # The first use of a trip is where its lookup was awaited before: charge
                     # its engine bytes (memoized or not) and raise its failure here.
                     known = trips[engine_id]
-                    if isinstance(known, _BoardTrip):
-                        _settle(known.response_bytes, None, byte_budget)
-                    else:
-                        loaded = await known
+                    if known is None:
+                        loaded = await ahead.take(lookups[engine_id])
                         _settle(loaded.size, loaded.error, byte_budget)
                         trips[engine_id] = loaded.trip
+                    else:
+                        _settle(known.response_bytes, None, byte_budget)
                     settled.add(engine_id)
                 for exact, event in _board_events(
                     trips[engine_id], item, wire, stop_ids, platform_codes
@@ -1028,13 +1086,8 @@ async def departures(
                     events[exact] = event
             if failure is not None:
                 raise failure
-        if len(plans) < len(reads):
-            # The plan stopped at a response that failed before it was parsed.
-            failed = reads[len(plans)]
-            _settle(failed.size, failed.error, byte_budget)
     finally:
-        if workers:
-            await _stop_workers(workers)
+        await ahead.close()
     ordered = sorted(events.items(), key=lambda pair: pair[0])
     if after is not None:
         ordered = [entry for entry in ordered if list(entry[0]) > after]
@@ -1068,7 +1121,9 @@ async def next_departures(
     when the per-stop trip-lookup bound stopped the scan before ``per_stop`` lines were found
     or the window was exhausted, so "fewer lines" is never presented as "no more lines".
 
-    ``slots`` bounds the engine requests in flight (shared by the stops of one request).
+    The caller holds one of ``slots`` for this stop, as before. The stop's own requests
+    run one after another under it; the times of a station's further platforms are read
+    ahead only into slots that are free with no stop waiting (see ``_ReadAhead``).
     """
     start_utc = as_utc_instant(start)
     end_utc = start_utc + timedelta(minutes=horizon)
@@ -1077,19 +1132,30 @@ async def next_departures(
         raise TimetableFailure("NOT_FOUND", 404)
     stop_ids, platform_codes = scope
     budget = {"bytes": 0} if budget is None else budget
-    slots = asyncio.Semaphore(1) if slots is None else slots
+    if slots is None:
+        slots = asyncio.Semaphore(NEARBY_ENGINE_CONCURRENCY - 1)
+    ahead = _ReadAhead(slots)
+    reads = ahead.add(
+        [
+            partial(_read_stop_times, snapshot, source_stop_id, start_utc, horizon)
+            for source_stop_id in stop_ids
+        ]
+    )
     wire_events = []
-    for read in await _read_stop_times(snapshot, stop_ids, start_utc, horizon, slots):
-        wire_items = _stop_times_items(read, budget)
-        if len(wire_items) > _DEPARTURES_MAX_EVENTS:
-            raise TimetableFailure("DATA_UNAVAILABLE", 503)
-        for item in wire_items:
-            wire = _wire_event(item, start_utc, end_utc)
-            if wire is None:
-                continue
-            if item["place"].get("pickupType") == "NOT_ALLOWED":
-                continue  # The engine itself says no boarding here; no lookup needed.
-            wire_events.append((wire, item))
+    try:
+        for entry in reads:
+            wire_items = _stop_times_items(await ahead.take(entry), budget)
+            if len(wire_items) > _DEPARTURES_MAX_EVENTS:
+                raise TimetableFailure("DATA_UNAVAILABLE", 503)
+            for item in wire_items:
+                wire = _wire_event(item, start_utc, end_utc)
+                if wire is None:
+                    continue
+                if item["place"].get("pickupType") == "NOT_ALLOWED":
+                    continue  # The engine itself says no boarding here; no lookup needed.
+                wire_events.append((wire, item))
+    finally:
+        await ahead.close()
     wire_events.sort(key=lambda pair: (pair[0][0].isoformat(), pair[0][1], pair[0][2]))
     generation_id = snapshot.generation.id
     trips: dict[str, _BoardTrip] = {}
@@ -1110,8 +1176,7 @@ async def next_departures(
             lookups += 1
             known = _cache_get(_board_cache, (generation_id, engine_id))
             if known is None:
-                async with slots:
-                    loaded = await _load_board_trip(snapshot, engine_id)
+                loaded = await _load_board_trip(snapshot, engine_id)
                 _settle(loaded.size, loaded.error, budget)
                 known = loaded.trip
             else:

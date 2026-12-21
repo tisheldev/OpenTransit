@@ -650,8 +650,17 @@ class StationEngine:
 
     def __init__(self, faults=None, delays=None):
         self.faults, self.delays, self.log = faults or {}, delays or {}, []
+        self.in_flight = self.peak = 0
 
     async def __call__(self, request):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            return await self.answer(request)
+        finally:
+            self.in_flight -= 1
+
+    async def answer(self, request):
         if request.url.path.endswith("/stoptimes"):
             stop = request.url.params["stopId"].removeprefix("mot60day_")
             key = f"S:{stop}"
@@ -748,6 +757,63 @@ def test_station_failures_resolve_in_request_order_not_completion_order():
                 {first: first_fault, second: second_fault}, delays={first: 0.004}
             )
             assert station_board(engine) == single[first, first_fault], (first, second)
+
+
+@pytest.mark.parametrize(
+    "failing,hanging",
+    [
+        ("S:station", "S:one"),
+        ("S:one", "S:two"),
+        ("T:p", "T:q"),
+        ("T:p", "S:two"),
+        ("T:r", "S:two"),
+        ("T:q", "T:t"),
+    ],
+)
+def test_a_failure_does_not_wait_for_a_read_that_comes_after_it(failing, hanging):
+    expected = station_board(StationEngine({failing: 500}))
+    engine = StationEngine({failing: 500}, delays={hanging: 30})
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(StationRef(STATION_SOURCES), client)
+            async with asyncio.timeout(2):
+                await departures(snapshot, "mot:stop:station", START, 60, 20, None)
+
+    timetable._board_cache.clear()
+    assert outcome(asyncio.run, run()) == expected
+    assert expected[0] is TimetableFailure
+
+
+def test_station_reads_run_ahead_within_the_bound_and_in_turn_without_a_free_lane():
+    engine = StationEngine(delays={key: 0.01 for key in STATION_ORDER})
+    assert isinstance(station_board(engine), dict)
+    assert 1 < engine.peak <= timetable._DEPARTURES_ENGINE_CONCURRENCY
+
+    async def scan(engine, held):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(StationRef(STATION_SOURCES), client)
+            lanes = asyncio.Semaphore(3)
+            for _ in range(held):
+                await lanes.acquire()
+            return await next_departures(snapshot, "mot:stop:station", START, 60, 5, None, lanes)
+
+    # Every lane held by other stops: this stop's requests run one after another, as before.
+    timetable._board_cache.clear()
+    busy = StationEngine(delays={key: 0.01 for key in STATION_ORDER})
+    alone = asyncio.run(scan(busy, 3))
+    assert busy.peak == 1
+    assert busy.log == ["S:station", "S:one", "S:two", "T:p", "T:q", "T:r", "T:s"]
+    # Free lanes: the platforms' times are read ahead; the answer is the same.
+    timetable._board_cache.clear()
+    free = StationEngine(delays={key: 0.01 for key in STATION_ORDER})
+    assert asyncio.run(scan(free, 0)) == alone
+    assert 1 < free.peak <= 4
+    assert sorted(free.log) == sorted(busy.log)
 
 
 def test_a_slow_request_does_not_change_the_station_board():

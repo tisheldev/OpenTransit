@@ -280,21 +280,22 @@ def timetable_router(settings, clock, problem) -> APIRouter:
         budget = {"bytes": 0}
 
         async def summarize(pin):
-            # The slots bound the engine requests in flight for this request, whichever
-            # stop they belong to, so a station of many platforms does not hold up the rest.
-            try:
-                result = await next_departures(
-                    snapshot, pin["stop_id"], start_utc, horizon, per_stop, budget, engine_slots
-                )
-            except TimetableFailure as exc:
-                if exc.code == "ENGINE_TIMEOUT":
-                    raise
-                return {"departuresState": "unavailable", "reason": exc.code}
-            except ValueError, KeyError, TypeError, IndexError:
-                return {"departuresState": "unavailable", "reason": "ENGINE_INVALID_RESPONSE"}
-            except OSError, sqlite3.Error:
-                return {"departuresState": "unavailable", "reason": "DATA_UNAVAILABLE"}
-            return {"departuresState": "available", **result}
+            # The stop holds a slot as before; a station's further platforms are read ahead
+            # only into slots that are free with no stop waiting for one.
+            async with engine_slots:
+                try:
+                    result = await next_departures(
+                        snapshot, pin["stop_id"], start_utc, horizon, per_stop, budget, engine_slots
+                    )
+                except TimetableFailure as exc:
+                    if exc.code == "ENGINE_TIMEOUT":
+                        raise
+                    return {"departuresState": "unavailable", "reason": exc.code}
+                except ValueError, KeyError, TypeError, IndexError:
+                    return {"departuresState": "unavailable", "reason": "ENGINE_INVALID_RESPONSE"}
+                except OSError, sqlite3.Error:
+                    return {"departuresState": "unavailable", "reason": "DATA_UNAVAILABLE"}
+                return {"departuresState": "available", **result}
 
         try:
             async with asyncio.timeout(settings.journey_deadline_seconds):
