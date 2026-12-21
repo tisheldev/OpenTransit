@@ -8,7 +8,8 @@ import sqlite3
 import struct
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 
 import httpx
 from pydantic import TypeAdapter
@@ -276,7 +277,8 @@ def spliced_body(response: JourneyResponse, shapes: list[bytes]) -> bytes:
     return b"".join(body)
 
 
-def location(value: dict) -> Location:
+def _position(value: dict) -> tuple[float, float, object]:
+    """A place's checked latitude and longitude and its public stop reference."""
     lat, lon = float(value["lat"]), float(value["lon"])
     if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90:
         raise ValueError("Invalid location")
@@ -285,6 +287,11 @@ def location(value: dict) -> Location:
     stop_id = value.get("stopId")
     if stop_id:
         stop_id = _public_reference("stop", stop_id)
+    return lat, lon, stop_id
+
+
+def location(value: dict) -> Location:
+    lat, lon, stop_id = _position(value)
     return Location(
         name=value["name"],
         latitude=lat,
@@ -294,9 +301,24 @@ def location(value: dict) -> Location:
     )
 
 
+@lru_cache(maxsize=4096)
+def _local_clock(text: str) -> datetime:
+    """to_local_display(instant(text)); the same few hundred instants fill every answer."""
+    return to_local_display(instant(text))
+
+
 def timing(value: dict) -> Timing:
-    start = instant(value["scheduledStartTime"])
-    end = instant(value["scheduledEndTime"])
+    start_text, end_text = value["scheduledStartTime"], value["scheduledEndTime"]
+    if type(start_text) is str and type(end_text) is str:
+        try:
+            local_start, local_end = _local_clock(start_text), _local_clock(end_text)
+            checked_duration_seconds(local_start, local_end)
+        except ValueError, OverflowError:
+            pass  # Unreadable or reversed: the steps below raise what they always did.
+        else:
+            return Timing(scheduledDeparture=local_start, scheduledArrival=local_end)
+    start = instant(start_text)
+    end = instant(end_text)
     try:
         checked_duration_seconds(start, end)
     except ValueError as exc:
@@ -315,9 +337,17 @@ def _public_reference(kind: str, engine_id: str) -> str:
     return f"{prefix}{source_id}"
 
 
+_DATED_TRIP = re.compile(r"(\d{8})_(\d{2}:\d{2}(?::\d{2})?)_mot60day_(.+)")
+
+
+@lru_cache(maxsize=512)
+def _service_date(text: str) -> date:
+    return datetime.strptime(text, "%Y%m%d").date()
+
+
 def transit(value: dict) -> Transit:
     engine_id = value["tripId"]
-    match = re.fullmatch(r"(\d{8})_(\d{2}:\d{2}(?::\d{2})?)_mot60day_(.+)", engine_id)
+    match = _DATED_TRIP.fullmatch(engine_id)
     if not match:
         raise ValueError("Unrecognized dated trip identity")
     return Transit(
@@ -328,7 +358,7 @@ def transit(value: dict) -> Transit:
         headsign=value.get("headsign"),
         engineTripId=engine_id,
         sourceTripId=match[3],
-        serviceDate=datetime.strptime(match[1], "%Y%m%d").date(),
+        serviceDate=_service_date(match[1]),
         startTime=match[2],
     )
 
@@ -339,6 +369,8 @@ STREET_PATH_UNAVAILABLE = "street_path_unavailable"
 def _optional_clock(value: object) -> datetime | None:
     if value is None:
         return None
+    if type(value) is str:
+        return _local_clock(value)
     return to_local_display(instant(value))
 
 
@@ -357,13 +389,24 @@ def stopovers(value: object) -> list[Stopover] | None:
                 return None
             if item.get("pickupType") == "NOT_ALLOWED" and item.get("dropoffType") == "NOT_ALLOWED":
                 continue
-            place = location(item)
+            lat, lon, stop_id = _position(item)
+            name, code = item["name"], item.get("stopCode")
+            if (
+                type(name) is not str
+                or not (stop_id is None or type(stop_id) is str)
+                or not (code is None or type(code) is str)
+            ):
+                # Not already what a Location holds: let its validation decide, as before.
+                place = Location(
+                    name=name, latitude=lat, longitude=lon, stopId=stop_id, stopCode=code
+                )
+                name, stop_id = place.name, place.stopId
             result.append(
                 Stopover(
-                    name=place.name,
-                    stopId=place.stopId,
-                    latitude=place.latitude,
-                    longitude=place.longitude,
+                    name=name,
+                    stopId=stop_id,
+                    latitude=lat,
+                    longitude=lon,
                     scheduledArrival=_optional_clock(item.get("scheduledArrival")),
                     scheduledDeparture=_optional_clock(item.get("scheduledDeparture")),
                 )
@@ -563,12 +606,23 @@ def assemble_journey(legs: list[Leg], transfers: int) -> Journey:
     )
 
 
+def _instant_text(value: datetime) -> str:
+    """instant(value.isoformat()).isoformat(): an aware datetime's own ISO text.
+
+    fromisoformat() restores the wall time and UTC offset that isoformat() wrote, so
+    writing it again gives the same text; only the offset requirement remains to check.
+    """
+    if value.utcoffset() is None:
+        raise ValueError("An explicit timezone offset is required")
+    return value.isoformat()
+
+
 def _journey_fingerprint(journey: Journey) -> str:
     identity = [
         {
             "mode": leg.mode,
-            "departure": instant(leg.timing.scheduledDeparture.isoformat()).isoformat(),
-            "arrival": instant(leg.timing.scheduledArrival.isoformat()).isoformat(),
+            "departure": _instant_text(leg.timing.scheduledDeparture),
+            "arrival": _instant_text(leg.timing.scheduledArrival),
             "from": leg.origin.stopId or [leg.origin.latitude, leg.origin.longitude],
             "to": leg.destination.stopId or [leg.destination.latitude, leg.destination.longitude],
             "trip": leg.transit.engineTripId if leg.transit else None,
