@@ -248,16 +248,14 @@
         "--queries",
         "/generation/probe-queries.json",
         "--output",
-        "/run/opentransit/probe.json"
+        "/run/opentransit/probe.json",
+        "--engine-wait-seconds",
+        "600"
       ],
       "dependsOn": [
         {
           "containerName": "init",
           "condition": "SUCCESS"
-        },
-        {
-          "containerName": "motis",
-          "condition": "HEALTHY"
         }
       ],
       "environment": [

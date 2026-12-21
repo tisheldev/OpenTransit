@@ -84,7 +84,7 @@ def test_dependency_graph_is_exactly_the_specified_order():
         "init": {},
         "motis": {"init": "SUCCESS"},
         "photon": {"init": "SUCCESS"},
-        "verifier": {"init": "SUCCESS", "motis": "HEALTHY"},
+        "verifier": {"init": "SUCCESS"},
         "api": {"verifier": "SUCCESS", "motis": "HEALTHY", "photon": "HEALTHY"},
     }
     essential = {c["name"]: c["essential"] for c in task["containerDefinitions"]}
@@ -176,7 +176,7 @@ def _mutations():
         _container(task, "init")["dependsOn"] = [{"containerName": "api", "condition": "SUCCESS"}]
 
     def success_on_essential(task):
-        _container(task, "verifier")["dependsOn"][1]["condition"] = "SUCCESS"
+        api(task)["dependsOn"][1]["condition"] = "SUCCESS"  # motis is essential
 
     def missing_edge(task):
         api(task)["dependsOn"] = [

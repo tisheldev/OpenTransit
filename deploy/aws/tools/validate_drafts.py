@@ -92,7 +92,7 @@ REQUIRED_EDGES = {
     # container -> {dependency: condition}
     "motis": {"init": "SUCCESS"},
     "photon": {"init": "SUCCESS"},
-    "verifier": {"init": "SUCCESS", "motis": "HEALTHY"},
+    "verifier": {"init": "SUCCESS"},
     "api": {"verifier": "SUCCESS", "motis": "HEALTHY", "photon": "HEALTHY"},
 }
 ESSENTIAL = {"init": False, "verifier": False, "motis": True, "photon": True, "api": True}

@@ -271,11 +271,12 @@ def render_task_definition(variant: str) -> dict:
                 "/generation/probe-queries.json",
                 "--output",
                 "/run/opentransit/probe.json",
+                # Verify artifacts while MOTIS loads, then wait for it to listen; no HEALTHY
+                # gate, so the probe's hashing overlaps engine startup.
+                "--engine-wait-seconds",
+                "600",
             ],
-            dependsOn=[
-                {"containerName": "init", "condition": "SUCCESS"},
-                {"containerName": "motis", "condition": "HEALTHY"},
-            ],
+            dependsOn=[{"containerName": "init", "condition": "SUCCESS"}],
             startTimeout=600,
             environment=[
                 {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
