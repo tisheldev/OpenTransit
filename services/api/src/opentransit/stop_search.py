@@ -676,6 +676,11 @@ class _SearchIndex:
             located = row.get("latitude") is not None and row.get("longitude") is not None
             self.row_lat.append(row["latitude"] if located else None)
             self.row_lon.append(row["longitude"] if located else None)
+        # cos(radians(latitude)) per row: the factor ``_distance_m`` computes for its second
+        # point, kept so ``_distances_from`` repeats the same arithmetic with fewer calls.
+        self.row_cos = [
+            math.cos(math.radians(lat)) if lat is not None else None for lat in self.row_lat
+        ]
         self.display_norm: dict[str, list[str]] = {}
         for language in ("he", "en"):
             memo: dict[str, str] = {}
@@ -971,6 +976,25 @@ class _SearchIndex:
             return None
         return {row: value for _key, row, value in heapq.nsmallest(limit, keyed)}
 
+    def _distances_from(self, origin: tuple[float, float]) -> Callable[[int], float]:
+        """``_distance_m(origin[0], origin[1], lat, lon)`` of a located row, bit for bit.
+
+        The same operations in the same order; only the factors that depend on one point
+        (the origin's cosine, the row's cosine) are computed once instead of per call.
+        """
+        lat1, lon1 = origin
+        cos1 = math.cos(math.radians(lat1))
+        row_lat, row_lon, row_cos = self.row_lat, self.row_lon, self.row_cos
+        radians, sin, asin, sqrt = math.radians, math.sin, math.asin, math.sqrt
+        radius = _EARTH_RADIUS_M
+
+        def distance(row: int) -> float:
+            d_phi, d_lam = radians(row_lat[row] - lat1), radians(row_lon[row] - lon1)
+            value = sin(d_phi / 2) ** 2 + cos1 * row_cos[row] * sin(d_lam / 2) ** 2
+            return 2 * radius * asin(sqrt(value))
+
+        return distance
+
     def bounded_winners(
         self,
         scored: dict[int, float],
@@ -1009,11 +1033,15 @@ class _SearchIndex:
         stop_requested = "stop" in requested
         row_sid, row_station, row_rail = self.row_sid, self.row_station, self.row_rail
         row_parent, row_group = self.row_parent, self.row_group
-        row_lat, row_lon, importance = self.row_lat, self.row_lon, self.importance
+        row_lat, importance = self.row_lat, self.importance
         names = self.display_norm[language]
-        centers = locality.centers if locality is not None else ()
+        from_near = self._distances_from(near) if near is not None else None
+        from_centers = [
+            self._distances_from(center) for center in (locality.centers if locality else ())
+        ]
         best: dict[int, tuple[float, int]] = {}
         keyed: list[tuple[tuple, int, float]] = []
+        heads: list[tuple] = []
         for step, value in enumerate(values):
             fresh: list[int] = []
             for row in by_score[value]:
@@ -1041,29 +1069,36 @@ class _SearchIndex:
                     # The station's label does not show the match: show the platform's.
                     name = names[row]
                 located = row_lat[base] is not None
-                distance = math.inf
-                if near is not None and located:
-                    distance = _distance_m(near[0], near[1], row_lat[base], row_lon[base])
+                distance = from_near(base) if from_near is not None and located else math.inf
                 weight = max(importance[row], importance[base])
                 if partial:
-                    key: tuple = (value, distance, -weight, name, row_sid[base])
+                    keyed.append(((value, distance, -weight, name, row_sid[base]), row, value))
+                    continue
+                effective = value + (
+                    _FAR_PENALTY if near is not None and distance > _NEAR_FAR_M else 0
+                )
+                if locality is None:
+                    keyed.append(((effective, distance, name, row_sid[base]), row, value))
                 else:
-                    effective = value + (
-                        _FAR_PENALTY if near is not None and distance > _NEAR_FAR_M else 0
-                    )
-                    if locality is None:
-                        key = (effective, distance, name, row_sid[base])
-                    else:
-                        offset, centrality = math.inf, 0.0
-                        if centers and located:
-                            offset = min(
-                                _distance_m(center[0], center[1], row_lat[base], row_lon[base])
-                                for center in centers
-                            )
-                            centrality = weight * math.exp(-offset / _LOCALITY_DECAY_M)
-                        key = (effective, distance, -centrality, offset, -weight, name)
-                        key += (row_sid[base],)
-                keyed.append((key, row, value))
+                    heads.append(((effective, distance), row, base, name, weight, located))
+            if heads:
+                # A locality key extends (effective, distance) with the centre offset; a
+                # group whose head exceeds the limit-th smallest head so far can never
+                # reach the page (heads only get smaller as groups are added), so its
+                # offsets are not computed and it is dropped. At least ``limit`` kept
+                # groups remain at or below that head, so the stopping bound stays valid.
+                pool = [item[0] for item in heads] + [item[0][:2] for item in keyed]
+                cut = heapq.nsmallest(limit, pool)[-1] if len(pool) >= limit else None
+                for head, row, base, name, weight, located in heads:
+                    if cut is not None and head > cut:
+                        continue
+                    offset, centrality = math.inf, 0.0
+                    if from_centers and located:
+                        offset = min(distance_to(base) for distance_to in from_centers)
+                        centrality = weight * math.exp(-offset / _LOCALITY_DECAY_M)
+                    key = (*head, -centrality, offset, -weight, name, row_sid[base])
+                    keyed.append((key, row, value))
+                heads.clear()
             if len(keyed) >= limit:
                 bound = heapq.nsmallest(limit, (item[0][0] for item in keyed))[-1]
                 if step + 1 == len(values) or bound < values[step + 1]:
@@ -1444,8 +1479,11 @@ def _search_uncached(
     }
 
 
+_EARTH_RADIUS_M = 6_371_008.8
+
+
 def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius = 6_371_008.8
+    radius = _EARTH_RADIUS_M
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     d_phi, d_lam = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
     value = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2) ** 2
