@@ -159,7 +159,8 @@ def geometry(value: dict | None) -> Geometry | None:
     encoded = value["points"]
     if not isinstance(encoded, str) or len(encoded) > 1_000_000:
         raise ValueError("Invalid geometry length")
-    return Geometry(coordinates=_decode(encoded, precision))
+    # Fresh lists of floats from the decoder: validation could only copy them.
+    return Geometry.model_construct(coordinates=_decode(encoded, precision))
 
 
 def location(value: dict) -> Location:
