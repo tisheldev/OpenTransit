@@ -400,12 +400,21 @@ class Engine:
         self.names, self.delays, self.statuses = names, delays or {}, statuses or {}
         self.pad = pad
         self.trip_requests, self.stop_requests = [], 0
-        self.in_flight = self.peak = 0
+        self.in_flight = self.peak = self.cancelled = 0
 
     async def __call__(self, request):
         self.in_flight += 1
         self.peak = max(self.peak, self.in_flight)
         try:
+            return await self.answer(request)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        finally:
+            self.in_flight -= 1
+
+    async def answer(self, request):
+        if True:
             if request.url.path.endswith("/stoptimes"):
                 self.stop_requests += 1
                 await asyncio.sleep(0)
@@ -421,8 +430,6 @@ class Engine:
             body = body_for(SOURCES[name], engine_id, SERVICE_DATE)
             body["padding"] = "x" * self.pad
             return httpx.Response(200, json=body)
-        finally:
-            self.in_flight -= 1
 
 
 def run_board(engine, calls, generation_id="boards"):
@@ -517,7 +524,7 @@ def test_the_first_failure_in_stop_time_order_wins_whatever_finishes_first(
     assert all(key[1] not in {TRIPS[name] for name in statuses} for key in timetable._board_cache)
 
 
-def test_a_deadline_cancels_the_lookups_still_in_flight():
+def test_a_deadline_leaves_the_exchanges_on_the_wire_to_end_unused():
     engine = Engine(delays={name: 0.2 for name in TRIPS})
 
     async def run():
@@ -528,10 +535,112 @@ def test_a_deadline_cancels_the_lookups_still_in_flight():
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.05):
                     await departures(snapshot, "mot:stop:board", START, 60, 20, None)
-            return [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            # The request's own tasks are gone. Its engine exchanges are not cancelled: a
+            # cancelled httpx request can keep its pool connection for good.
+            left = {task for task in asyncio.all_tasks() if task is not asyncio.current_task()}
+            assert left == timetable._exchanges
+            assert len(left) == timetable._DEPARTURES_ENGINE_CONCURRENCY
+            results = await asyncio.gather(*left)
+            await asyncio.sleep(0)
+            assert not timetable._exchanges
+            return results
 
-    assert asyncio.run(run()) == []
+    timetable._board_cache.clear()
+    results = asyncio.run(run())
+    # Each ended by itself with nothing kept: no payload, no failure, nothing memoized.
+    assert all(result[:2] == (None, None) and result[3] is None for result in results)
+    assert engine.cancelled == 0 and engine.in_flight == 0
     assert len(engine.trip_requests) == timetable._DEPARTURES_ENGINE_CONCURRENCY
+    assert not timetable._board_cache
+
+
+class SlowBody(httpx.AsyncByteStream):
+    def __init__(self, log):
+        self.log = log
+
+    async def __aiter__(self):
+        for index in range(6):
+            await asyncio.sleep(0.05)
+            self.log.append(index)
+            yield b" " * 10
+
+    async def aclose(self):
+        self.log.append("closed")
+
+
+def test_a_read_nobody_waits_for_stops_at_the_next_chunk_and_closes_its_response():
+    log = []
+
+    async def engine(request):
+        return httpx.Response(200, stream=SlowBody(log))
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(Ref(SOURCES), client)
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.075):
+                    await timetable._read_json(snapshot, "/api/v6/trip", {"tripId": "x"})
+            (task,) = timetable._exchanges
+            return await task
+
+    assert asyncio.run(run()) == (None, None, 10, None)
+    assert log == [0, 1, "closed"]
+
+
+def test_an_engine_read_keeps_its_outcomes_when_run_in_its_own_task():
+    async def read(engine, **options):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(engine), base_url="http://engine"
+        ) as client:
+            snapshot = Snapshot(Ref(SOURCES), client)
+            return await timetable._read_json(snapshot, "/api/v6/trip", {"tripId": "x"}, **options)
+
+    def failure(read):
+        return read.body, (read.error.code, read.error.status), read.size
+
+    def answer(status=200, content=b"{}"):
+        async def engine(request):
+            return httpx.Response(status, content=content)
+
+        return engine
+
+    def raising(exc):
+        async def engine(request):
+            raise exc
+
+        return engine
+
+    assert asyncio.run(read(answer(content=b'{"a": [1.5]}'))) == ({"a": [1.5]}, None, 12)
+    assert failure(asyncio.run(read(answer(content=b"{")))) == (
+        None,
+        ("ENGINE_INVALID_RESPONSE", 503),
+        1,
+    )
+    assert failure(asyncio.run(read(answer(500)))) == (None, ("DATA_UNAVAILABLE", 503), 0)
+    assert failure(asyncio.run(read(answer(404)))) == (None, ("DATA_UNAVAILABLE", 503), 0)
+    assert failure(asyncio.run(read(answer(404), not_found=True))) == (None, ("NOT_FOUND", 404), 0)
+    assert failure(asyncio.run(read(raising(httpx.ReadTimeout("slow"))))) == (
+        None,
+        ("ENGINE_TIMEOUT", 504),
+        0,
+    )
+    assert failure(asyncio.run(read(raising(httpx.PoolTimeout("full"))))) == (
+        None,
+        ("ENGINE_TIMEOUT", 504),
+        0,
+    )
+    assert failure(asyncio.run(read(raising(httpx.ConnectError("down"))))) == (
+        None,
+        ("DATA_UNAVAILABLE", 503),
+        0,
+    )
+    # Anything else is raised to the caller as it was, in the caller's turn.
+    with pytest.raises(OSError, match="disk"):
+        asyncio.run(read(raising(OSError("disk"))))
+    with pytest.raises(RecursionError):
+        asyncio.run(read(answer(content=b"[" * 100_000)))
 
 
 def test_nearby_scan_uses_and_charges_memoized_trips(monkeypatch):
