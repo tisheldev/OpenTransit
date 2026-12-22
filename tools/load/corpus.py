@@ -7,6 +7,8 @@ with a pinned clock, it writes request lists in ``golden.py``'s JSON-lines forma
         --generation C:/ot/generations/20261114 --api http://127.0.0.1:8600 \
         --out C:/ot/perf/harness/corpus/v1 [--seed N] [--golden-size 3000] [--pool-scale 1.0]
     uv run --project services/api --locked python tools/load/corpus.py compare DIR_A DIR_B
+    uv run --project services/api --locked python tools/load/corpus.py hubs \
+        --generation C:/ot/generations/20261114 --out C:/ot/perf/harness/corpus/v1/pools-hubs/hubs.jsonl
 
 ``build`` refuses to overwrite an output directory. The same seed, generation and baseline
 answers give byte-identical files (``compare`` checks two builds by SHA-256); only
@@ -4083,9 +4085,50 @@ def compare(args) -> int:
     return 1 if different else 0
 
 
+def hubs(args) -> int:
+    """The stop-screen board at the busiest stops, as a pool of its own (no API needed).
+
+    The ordinary pools hold only requests the baseline answers 200 in time, which removes
+    most hub stops; this pool keeps them, so the share answered and its latency can be
+    measured for any source. Same ranking and request as the build's probe.
+    """
+    out = Path(args.out)
+    if out.exists():
+        raise SystemExit(f"{out} exists; a corpus file is never overwritten")
+    world = load_world(
+        Path(args.generation), Path(args.cache_dir) if args.cache_dir else None
+    )
+    boardable = [stop for stop in world.stops if stop.volume > 0 and not stop.station]
+    ranked = sorted(boardable, key=lambda stop: -stop.volume)[: args.count]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "x", encoding="utf-8", newline="\n") as sink:
+        for rank, stop in enumerate(ranked, 1):
+            row = {
+                "id": f"hubs-{rank:05d}",
+                "class": "hubs",
+                "path": f"/v1/stops/{segment(stop.id)}/departures",
+                "query": dict(PROBE_QUERY),
+            }
+            sink.write(
+                json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
+    print(json.dumps({"out": str(out), "requests": len(ranked), "query": PROBE_QUERY}))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    busy = commands.add_parser("hubs", help="write the busiest-stop board pool")
+    busy.add_argument(
+        "--generation", required=True, help="a complete generation directory"
+    )
+    busy.add_argument(
+        "--out", required=True, help="new file, e.g. <corpus>/pools-hubs/hubs.jsonl"
+    )
+    busy.add_argument("--count", type=int, default=100)
+    busy.add_argument("--cache-dir", help="reference-data cache of an earlier build")
+    busy.set_defaults(run=hubs)
     make_ = commands.add_parser("build", help="write a new corpus directory")
     make_.add_argument(
         "--generation", required=True, help="a complete generation directory"
