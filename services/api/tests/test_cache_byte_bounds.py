@@ -115,7 +115,7 @@ def test_an_entry_bound_alone_still_works_without_a_byte_budget():
 
 def test_documented_budgets_are_wired_into_every_result_cache():
     assert search_cache.STOP_RESULT_CACHE_BYTES == 6 * 1024 * 1024
-    assert search_cache.GEOCODER_CACHE_BYTES == 2 * 1024 * 1024
+    assert search_cache.GEOCODER_CACHE_BYTES == 4 * 1024 * 1024
     caches = GeocoderCaches("g")
     for backend in GeocoderCaches.BACKENDS:
         assert caches._caches[backend].max_bytes == search_cache.GEOCODER_CACHE_BYTES

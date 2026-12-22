@@ -33,9 +33,13 @@ from typing import Any
 # results from growing the cache to 17 MB.
 STOP_RESULT_CACHE_ENTRIES = 512
 STOP_RESULT_CACHE_BYTES = 6 * 1024 * 1024
-# Complete geocoder responses per backend and snapshot (at most 20 items each).
+# Complete geocoder responses per backend and snapshot (at most 20 items each). Measured
+# on the national feed: 13 KB an entry for one backend and 25 KB for the other in an
+# ordinary mix, 44 KB for address queries at limit 20. The byte budget holds every entry
+# of the smaller backend and most of the larger one; without it 256 of the largest
+# answers are 11 MiB a backend.
 GEOCODER_CACHE_ENTRIES = 256
-GEOCODER_CACHE_BYTES = 2 * 1024 * 1024
+GEOCODER_CACHE_BYTES = 4 * 1024 * 1024
 # Charged per entry on top of its key and value: the LRU slot and the entry record.
 _ENTRY_OVERHEAD_BYTES = 160
 
