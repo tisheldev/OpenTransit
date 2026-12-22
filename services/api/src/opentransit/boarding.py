@@ -59,15 +59,25 @@ def _bearing(dx: float, dy: float) -> float:
 def _nearest_on_path(points, start_segment: int):
     """(distance, segment index, t, x, y) of the path point nearest the origin (0, 0)."""
     best = None
+    best_distance = math.inf
+    ax, ay = points[start_segment]
     for index in range(start_segment, len(points) - 1):
-        (ax, ay), (bx, by) = points[index], points[index + 1]
+        bx, by = points[index + 1]
         dx, dy = bx - ax, by - ay
         length2 = dx * dx + dy * dy
-        t = 0.0 if length2 == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length2))
+        if length2 == 0:
+            t = 0.0
+        else:
+            # max(0.0, min(1.0, value)), written out with the same comparisons.
+            t = -(ax * dx + ay * dy) / length2
+            t = t if t < 1.0 else 1.0
+            t = t if t > 0.0 else 0.0
         x, y = ax + t * dx, ay + t * dy
         distance = math.hypot(x, y)
-        if best is None or distance < best[0]:
+        if best is None or distance < best_distance:
+            best_distance = distance
             best = (distance, index, t, x, y)
+        ax, ay = bx, by
     return best
 
 
@@ -95,10 +105,16 @@ def boarding_geometry(
 ) -> BoardingGeometry:
     """Bearing and side of a boarding stop; ``stop``/``next_stop`` are (lon, lat)."""
     points = []
-    for item in path or []:
-        projected = _project(float(item[0]), float(item[1]), stop)
-        if not points or projected != points[-1]:
-            points.append(projected)
+    if path:
+        # _project for every vertex, with the origin's longitude scale computed once.
+        lon0, lat0 = stop
+        scale = _M_PER_DEG_LON_EQUATOR * math.cos(math.radians(lat0))
+        previous = None
+        for item in path:
+            projected = ((float(item[0]) - lon0) * scale, (float(item[1]) - lat0) * _M_PER_DEG_LAT)
+            if projected != previous:
+                points.append(projected)
+                previous = projected
     if len(points) >= 2:
         # Skip MOTIS's connector from the stop's own coordinate to the shape.
         start = 1 if math.hypot(*points[0]) < 0.5 and len(points) >= 3 else 0
