@@ -1,8 +1,11 @@
 import asyncio
+import importlib.machinery
 import json
 import logging
+import sys
 from types import SimpleNamespace
 
+import httpcore._synchronization as httpcore_synchronization
 import httpx
 import pytest
 
@@ -335,3 +338,15 @@ def test_phase_timing_distinguishes_valid_empty_and_unavailable_without_raw_erro
         }
         for record in records
     )
+
+
+def test_a_missing_sniffio_fails_fast_through_httpcores_asyncio_branch():
+    if sys.modules.get("sniffio", ...) is not None:
+        pytest.skip("sniffio is importable here; the marker is not installed")
+    # The marker only stands in for a module nothing on sys.path provides.
+    assert importlib.machinery.PathFinder.find_spec("sniffio") is None
+
+    async def library():
+        return httpcore_synchronization.current_async_library()
+
+    assert asyncio.run(library()) == "asyncio"

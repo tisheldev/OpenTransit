@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import math
 import re
+import sys
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
@@ -15,6 +17,15 @@ import httpx
 
 from opentransit.core.place_ref import candidate_identity_hash, encode_place_ref
 from opentransit.search_cache import GeocoderCaches, geocoder_caches
+
+# httpcore runs ``import sniffio`` inside a function on every request (six times per
+# engine request) and takes the asyncio branch on ImportError. sniffio is not in the
+# lock, and a failed import is not remembered, so each attempt searched all of sys.path:
+# 34 us per attempt on the image layout, 800 us with the dev stack's bind-mounted
+# sources. A None entry makes the same import fail at once, through the same branch;
+# it is set only when no sniffio is importable, so an installed one is never hidden.
+if importlib.util.find_spec("sniffio") is None:
+    sys.modules.setdefault("sniffio", None)
 
 MAX_GEOCODE_RESPONSE_BYTES = 2_000_000
 MAX_GEOCODE_TEXT_CHARS = 200
