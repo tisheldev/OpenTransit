@@ -41,8 +41,10 @@ Spec (all modes)
     cgroups      {"root": "/hostcg", "groups": {"api": "ot-perf-h1/<id>", ...},
                  "stack": ["motis", "photon", "api"], "cpus": [2]}: CPU time, throttling and
                  memory of each container are read from the host's cgroup tree at the window
-                 boundaries and on a timeline; ``/proc/stat`` gives what else ran on the
-                 measurement CPUs.
+                 boundaries and on a timeline (usage, anonymous and mapped-file memory, the
+                 limit, how often usage reached it, kernel kills; with the host's process
+                 ids visible, also ``RssAnon``/``RssFile`` of each container's largest
+                 process); ``/proc/stat`` gives what else ran on the measurement CPUs.
     probes       {"readyz": {"path": "/readyz", "intervalS": 10, "timeoutS": 2},
                  "healthz": {"path": "/healthz", "intervalS": 1, "timeoutS": 2}}: the load
                  balancer's health check and an event-loop stall indicator, each on its own
@@ -680,6 +682,14 @@ class Cgroups:
                 stat = self._table(base / "memory.stat")
                 out["anonBytes"], out["fileBytes"] = stat.get("anon"), stat.get("file")
                 out["inactiveFileBytes"] = stat.get("inactive_file")
+                out["mappedFileBytes"] = stat.get("file_mapped")
+                out["limitBytes"] = self._int(base / "memory.max")  # None when "max"
+                events = self._table(base / "memory.events")
+                out["limitHits"], out["oomKills"] = (
+                    events.get("max"),
+                    events.get("oom_kill"),
+                )
+                out["process"] = self.read_process(base / "cgroup.procs", relative)
         else:
             out["cpuNs"] = self._int(root / "cpuacct" / relative / "cpuacct.usage")
             cpu = self._table(root / "cpu" / relative / "cpu.stat")
@@ -697,6 +707,16 @@ class Cgroups:
                     "total_inactive_file", stat.get("inactive_file")
                 )
                 out["swapBytes"] = stat.get("total_swap", stat.get("swap"))
+                out["mappedFileBytes"] = stat.get(
+                    "total_mapped_file", stat.get("mapped_file")
+                )
+                out["limitBytes"] = self._int(memory / "memory.limit_in_bytes")
+                # Times the usage reached the limit (reclaim was forced), and kernel kills.
+                out["limitHits"] = self._int(memory / "memory.failcnt")
+                out["oomKills"] = self._table(memory / "memory.oom_control").get(
+                    "oom_kill"
+                )
+                out["process"] = self.read_process(memory / "cgroup.procs", relative)
         if (
             detail
             and out.get("memBytes") is not None
@@ -704,6 +724,43 @@ class Cgroups:
         ):
             out["workingSetBytes"] = max(0, out["memBytes"] - out["inactiveFileBytes"])
         return out
+
+    @staticmethod
+    def read_process(procs: Path, relative: str) -> dict | None:
+        """The largest process of a container: resident anonymous and file-backed memory
+        from ``/proc/<pid>/status``. Needs the host's process ids (the generator container
+        runs with ``--pid host``); a pid that is not in that cgroup here is not used."""
+        try:
+            pids = [int(item) for item in procs.read_text().split()]
+        except (OSError, ValueError):
+            return None
+        best = None
+        for pid in pids:
+            try:
+                if (
+                    relative.rsplit("/", 1)[-1]
+                    not in Path(f"/proc/{pid}/cgroup").read_text()
+                ):
+                    return None  # another pid namespace: these numbers are not ours
+                rows = [
+                    line.split()
+                    for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                ]
+            except OSError:
+                continue
+            fields = {row[0].rstrip(":"): row[1] for row in rows if len(row) >= 2}
+            if "RssAnon" not in fields:
+                continue
+            item = {
+                "pid": pid, "name": fields.get("Name"),
+                "rssAnonBytes": int(fields["RssAnon"]) * 1024,
+                "rssFileBytes": int(fields.get("RssFile", 0)) * 1024,
+                "rssShmemBytes": int(fields.get("RssShmem", 0)) * 1024,
+                "threads": int(fields.get("Threads", 0)),
+            }  # fmt: skip
+            if best is None or item["rssAnonBytes"] > best["rssAnonBytes"]:
+                best = item
+        return best
 
     def read_cpus(self) -> dict:
         """Per measurement CPU: busy, steal and idle milliseconds since boot (/proc/stat)."""
@@ -765,6 +822,11 @@ class Cgroups:
                 "fileEndBytes": b.get("fileBytes"),
                 "workingSetEndBytes": b.get("workingSetBytes"),
                 "swapEndBytes": b.get("swapBytes"),
+                "limitBytes": b.get("limitBytes"),
+                "limitHits": _difference(a.get("limitHits"), b.get("limitHits")),
+                "oomKills": _difference(a.get("oomKills"), b.get("oomKills")),
+                "processStart": a.get("process"),
+                "processEnd": b.get("process"),
             }
         out = {"windowSeconds": round(seconds, 3), "groups": groups, "missing": missing}
         if before["cpus"] and after["cpus"]:
@@ -797,6 +859,10 @@ class Cgroups:
                 "utilization": round(busy / capacity, 4) if capacity else None,
             }
         return out
+
+
+def _difference(a, b):
+    return None if a is None or b is None else b - a
 
 
 async def http_probe(host, port, path, timeout, stream=None, request=None):
@@ -1227,15 +1293,7 @@ class Session:
             completed = sum(1 for row in measured if row[6] > 0)
             result["resources"] = self.cgroups.delta(before, after, completed)
             result["resources"]["timeline"] = self._timeline(t0)
-            for name, values in result["resources"]["groups"].items():
-                seen = [
-                    sample["groups"][name].get("memBytes")
-                    for sample in [before, *self.timeline, after]
-                    if before["t"] <= sample["t"] <= after["t"]
-                ]
-                values["memPhasePeakBytes"] = max(
-                    (value for value in seen if value is not None), default=None
-                )  # highest sample in this window (sampled, so a lower bound)
+            self._peaks(result["resources"], before, after)
         result["probes"] = self.probes.summary(t0 + warmup, t0 + warmup + duration, t0)
         if watch is not None:
             result["recovery"] = await watch
@@ -1292,9 +1350,31 @@ class Session:
                     else None,
                     "memBytes": values.get("memBytes"),
                     "anonBytes": values.get("anonBytes"),
+                    "mappedFileBytes": values.get("mappedFileBytes"),
+                    "limitHits": values.get("limitHits"),
+                    "rssAnonBytes": (values.get("process") or {}).get("rssAnonBytes"),
+                    "rssFileBytes": (values.get("process") or {}).get("rssFileBytes"),
                 }
             rows.append(row)
         return rows
+
+    def _peaks(self, resources: dict, before: dict, after: dict) -> None:
+        """Highest sampled values inside one window (sampled, so lower bounds)."""
+        for name, values in resources["groups"].items():
+            seen = [
+                sample["groups"][name]
+                for sample in [before, *self.timeline, after]
+                if before["t"] <= sample["t"] <= after["t"]
+            ]
+            for key, field in (("memPhasePeakBytes", "memBytes"),
+                               ("anonPhasePeakBytes", "anonBytes")):  # fmt: skip
+                values[key] = max(
+                    (s[field] for s in seen if s.get(field) is not None), default=None
+                )
+            values["processRssAnonPeakBytes"] = max(
+                (s["process"]["rssAnonBytes"] for s in seen if s.get("process")),
+                default=None,
+            )
 
     def _generator(self, records, stats, seconds: float) -> dict:
         lag = distribution(sorted(row[3] * 1000 for row in records))
@@ -1508,9 +1588,19 @@ class Session:
                 max(0.0, t0 - now())
             )  # the CPU window starts with the load
             before = self.cgroups.snapshot() if self.cgroups.enabled else None
+            self.timeline = []
+            sampler = (
+                asyncio.get_running_loop().create_task(
+                    self._sampler(float(spec["sampleIntervalS"]))
+                )
+                if self.cgroups.enabled and spec.get("sampleIntervalS")
+                else None
+            )
             _, records, _ = await asyncio.get_running_loop().run_in_executor(
                 None, pipe.recv
             )
+            if sampler is not None:
+                sampler.cancel()
             after = self.cgroups.snapshot() if self.cgroups.enabled else None
             seconds = max((row[2] + row[4] for row in records), default=0.0)
             result = {"pass": number + 1, "seconds": round(seconds, 3),
@@ -1519,6 +1609,9 @@ class Session:
                 result["resources"] = self.cgroups.delta(
                     before, after, sum(1 for row in records if row[6] > 0)
                 )
+                if sampler is not None:
+                    result["resources"]["timeline"] = self._timeline(t0)
+                    self._peaks(result["resources"], before, after)
             if spec.get("perClassCpu") and self.cgroups.enabled:
                 result["note"] = (
                     "CPU per request is per class only when one class is run alone"
@@ -1652,6 +1745,13 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_snapshot(args) -> int:
+    """One reading of the cgroup counters (spec: {"cgroups": {...}}) as JSON."""
+    spec = json.loads(sys.stdin.read())
+    print(json.dumps(Cgroups(spec.get("cgroups")).snapshot(detail=True)))
+    return 0
+
+
 def cmd_wait(args) -> int:
     """Poll a URL until it answers 200; prints the seconds waited (used for startup timing)."""
     url = urlsplit(args.url)
@@ -1708,6 +1808,8 @@ def main() -> int:
     wait.add_argument("--timeout", type=float, default=900)
     wait.add_argument("--interval", type=float, default=0.2)
     wait.set_defaults(fn=cmd_wait)
+    snap = sub.add_parser("snapshot")
+    snap.set_defaults(fn=cmd_snapshot)
     users = sub.add_parser("users")
     users.add_argument("--rps", type=float, required=True)
     users.set_defaults(fn=cmd_users)

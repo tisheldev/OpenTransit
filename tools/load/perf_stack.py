@@ -397,7 +397,11 @@ def start_engines(cfg: dict) -> dict:
     docker(
         "run", "--detach", "--name", n["gen"], "--init", "--user", "0", "--memory", "3g",
         "--cpuset-cpus", cfg["gen_cpuset"], "--network", f"container:{n['motis']}",
-        "--cgroupns", "host", "-v", "/sys/fs/cgroup:/hostcg:ro", "--workdir", GEN_WORK,
+        # Host cgroup tree (read-only) and host process ids: the generator reads the
+        # server containers' CPU and memory counters and their processes' RssAnon/RssFile
+        # from its own CPUs, without running anything inside the measured containers.
+        "--cgroupns", "host", "--pid", "host", "-v", "/sys/fs/cgroup:/hostcg:ro",
+        "--workdir", GEN_WORK,
         "--entrypoint", "sleep", cfg["base_image"], "infinity",
     )  # fmt: skip
     push_tools(cfg["stack"])

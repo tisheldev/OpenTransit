@@ -32,6 +32,9 @@ Phases (``--phases``, comma list; default all but ``engine``)
               under the SLO (``--slo-quantile``, ``--slo-ms``, ``--max-error-rate``).
     classes   The same ladder for single classes (``--ladder-classes``).
     soak      Fixed rate at 50% and 80% of the first mix's maximum for ``--soak-seconds``.
+    memory-sweep  Only when named in ``--phases``: ``--memory-sweep-requests`` played once on
+              two connections against a freshly started API; did the API survive inside
+              its memory limit, and how did its memory move.
     overload  150% of that maximum: how it fails; from the end of its schedule one journey
               a second until one is answered (``recovery``: seconds, or never within
               ``--overload-recover-seconds``); then 50% again.
@@ -40,6 +43,17 @@ Phases (``--phases``, comma list; default all but ``engine``)
               hubs) as class ``hubs``: service table with the share answered 200 and, in
               the first repetition, a ladder. Last in each repetition, on a freshly
               started API, so that neither colours the other phases.
+Memory. Fixed-rate phases sample every container every 5 s: anonymous memory (``RssAnon``
+of the server process and the cgroup's), file-backed resident memory, usage against the
+limit; reported per phase as start, maximum, end and the slope over the last third in MiB
+per hour (``memory``), and over the run as each container's high-water
+(``summary.memoryHighWater``). A soak answers a memory question only when it is long: 45
+minutes or more per source (``--soak-seconds 2700 --soak-levels 80``) on pools large enough
+not to repeat. After every phase the three containers are inspected (running, OOMKilled,
+exit code, restart count, start time); a killed API is recorded (``kills``, with the phase
+and its seconds alive) and restarted, a dead Photon is started again, a dead MOTIS ends
+the run (all containers share its network namespace) with what was measured written out.
+
 Liveness. After every phase one journey, ``/readyz`` and a direct engine request are sent
 from the host, and the API's open descriptors are counted. Engine routes failing while the
 engine answers directly means the API has wedged itself: recorded (phase, seconds and
@@ -86,7 +100,23 @@ API_LINE = re.compile(
     r"request_id=([a-f0-9]{32}) route=(\S+) status=(\d{3}) duration_ms=([\d.]+)"
 )
 CORPUS_IN_GEN = "/work/corpus"
-ALL_PHASES = ("golden", "service", "ladder", "classes", "soak", "overload")
+ALL_PHASES = (
+    "golden",
+    "service",
+    "ladder",
+    "classes",
+    "soak",
+    "overload",
+    "memory-sweep",
+)
+DEFAULT_PHASES = ALL_PHASES[:-1]  # the memory sweep is asked for by name
+SWEEP_IN_GEN = "pools-extra/memory-sweep.jsonl"
+
+
+class EngineDied(RuntimeError):
+    """MOTIS is gone: every container shares its network namespace, the stack is over."""
+
+
 DEFAULT_LADDER_CLASSES = "journeys,places,departures,nearby,trips,stops_bbox,stop,hubs"
 HUBS_POOL = "pools-hubs/hubs.jsonl"  # corpus.py hubs: the board at the busiest stops
 ENGINE_ROUTES = ("journeys", "departures", "nearby", "trips")
@@ -228,6 +258,72 @@ class Runner:
             "engineDirect": http_status(urls["motis"] + DIRECT_PLAN + clock),
         }
 
+    def containers(self) -> dict:
+        """``docker inspect`` of the three server containers: alive, killed, restarted."""
+        out = {}
+        for role in ("api", "motis", "photon"):
+            proc = docker(
+                "inspect", self.state["names"][role], "--format",
+                "{{json .State}}\t{{.RestartCount}}", check=False,
+            )  # fmt: skip
+            if proc.returncode != 0:
+                out[role] = {"running": False, "missing": True}
+                continue
+            raw, _, restarts = proc.stdout.strip().rpartition("\t")
+            state = json.loads(raw)
+            out[role] = {
+                "running": state.get("Running"), "oomKilled": state.get("OOMKilled"),
+                "exitCode": state.get("ExitCode"), "restartCount": int(restarts or 0),
+                "startedAt": state.get("StartedAt"), "finishedAt": state.get("FinishedAt"),
+            }  # fmt: skip
+        return out
+
+    def memory(self) -> dict:
+        """Cgroup memory of each container now and its high-water since the container
+        started (read by the generator container: nothing runs in the measured ones)."""
+        proc = perf_stack.gen_exec(
+            self.stack, "snapshot", stdin=json.dumps({"cgroups": self.state["cgroups"]}),
+            check=False, timeout=60,
+        )  # fmt: skip
+        try:
+            groups = json.loads(proc.stdout)["groups"]
+        except (ValueError, KeyError):
+            return {}
+        keep = ("memBytes", "memPeakBytes", "anonBytes", "mappedFileBytes", "fileBytes",
+                "limitBytes", "limitHits", "oomKills", "process")  # fmt: skip
+        return {
+            role: {key: values.get(key) for key in keep}
+            for role, values in groups.items() if role in ("api", "motis", "photon")
+        }  # fmt: skip
+
+    def deaths(self, phase: str, entry: dict) -> None:
+        """A server container that is no longer running: recorded, restarted, never silent."""
+        for role, item in entry["containers"].items():
+            if item.get("running"):
+                continue
+            kill = {
+                "role": role, "phase": phase, "atUtc": utc(),
+                "oomKilled": bool(item.get("oomKilled")), "exitCode": item.get("exitCode"),
+                "startedAt": item.get("startedAt"), "finishedAt": item.get("finishedAt"),
+            }  # fmt: skip
+            if item.get("startedAt") and (item.get("finishedAt") or "0001") > "1970":
+                kill["secondsAlive"] = round(
+                    log_time(item["finishedAt"]) - log_time(item["startedAt"]), 1
+                )
+            self.record.setdefault("kills", []).append(kill)
+            say(f"  !!! after {phase}: the {role} container is not running: {kill}")
+            if role == "api":
+                kill["apiLog"] = self.log_facts(f"killed-{phase}")
+                kill["restart"] = self.restart(
+                    f"{'OOM-killed' if kill['oomKilled'] else 'exited'} during {phase}"
+                )
+            elif role == "photon":
+                docker("start", self.state["names"]["photon"], check=False)
+                time.sleep(20)
+                kill["restart"] = "docker start; " + str(self.containers()["photon"])
+            else:
+                raise EngineDied(f"MOTIS is not running after {phase}: {kill}")
+
     def open_fds(self) -> dict | None:
         """Open descriptors and sockets of the API server process (largest in the container)."""
         script = (
@@ -305,8 +401,11 @@ class Runner:
         entry = {
             "phase": phase, "atUtc": utc(),
             "secondsSinceApiStart": round(time.time() - self.api_started, 1),
+            "containers": self.containers(), "memory": self.memory(),
             "openFds": self.open_fds(),
         }  # fmt: skip
+        self.record.setdefault("health", []).append(entry)
+        self.deaths(phase, entry)
 
         def fine(probe):
             return (
@@ -318,7 +417,6 @@ class Runner:
             time.sleep(3)
             probe, attempts = self.probe(), attempts + 1
         entry["probe"], entry["attempts"] = probe, attempts
-        self.record.setdefault("health", []).append(entry)
         if fine(probe):
             return entry
         engine_ok = probe["engineDirect"]["status"] == 200
@@ -621,8 +719,44 @@ class Runner:
                 else ""
             )
         )
+        result["memory"] = memory_summary(result, args.warmup, seconds)
         result["healthAfter"] = self.health(label)
         return result
+
+    def memory_sweep(self, requests: Path) -> dict:
+        """A request list played once on two connections against a fresh API process: does
+        the API survive it inside its memory limit, and how does its memory move?"""
+        gen = self.state["names"]["gen"]
+        target = f"{CORPUS_IN_GEN}/{SWEEP_IN_GEN}"
+        docker("exec", gen, "mkdir", "-p", target.rsplit("/", 1)[0])
+        docker("cp", str(requests), f"{gen}:{target}")
+        with open(requests, encoding="utf-8") as source:
+            count = sum(1 for line in source if line.strip())
+        self.restart("a fresh API process for the memory sweep")
+        spec = {
+            "mode": "closed", "label": "memory-sweep", "users": 2, "passes": 1, "count": count,
+            "classes": {"memory_sweep": {"pool": target, "weight": 1.0}},
+            "seed": self.args.seed, "probes": {}, "sampleIntervalS": 5,
+        }  # fmt: skip
+        started = time.time()
+        result = self.generate(spec, timeout=count * self.args.timeout + 300)
+        block = result["passes"][0]
+        after = self.containers()
+        out = {
+            "requests": str(requests), "requestsSha256": sha256_file(requests),
+            "count": count, "connections": 2, "seconds": round(time.time() - started, 1),
+            "statuses": block["classes"]["memory_sweep"]["statuses"],
+            "survived": bool(after["api"].get("running")) and not after["api"].get("oomKilled"),
+            "apiContainerAfter": after["api"],
+            "memory": memory_summary(block, 0.0, block["seconds"]),
+            "latencyMs": block["classes"]["memory_sweep"]["latencyMs"],
+        }  # fmt: skip
+        say(
+            f"  memory sweep: {count} requests, statuses {out['statuses']}, API survived="
+            f"{out['survived']}, memory {out['memory'].get('api')}"
+        )
+        out["healthAfter"] = self.health("memory-sweep")
+        return out
 
     def golden(self, label: str, out: Path, stamp: str) -> dict:
         requests = self.corpus / "golden.jsonl"
@@ -644,6 +778,71 @@ class Runner:
         say(f"  golden: {result['stdout'] or result['stderr']}")
         self.health("golden")
         return result
+
+
+def mib(value) -> float | None:
+    return None if value is None else round(value / 2**20, 1)
+
+
+def memory_summary(result: dict, start: float, seconds: float) -> dict:
+    """Per container, from a phase's 5-second timeline: start, maximum and end of the
+    anonymous memory (the cgroup's, and ``RssAnon`` of its largest process when the
+    generator sees the host's process ids), file-backed resident memory, usage against the
+    limit, and the growth rate over the last third of the window in MiB per hour."""
+    resources = result.get("resources") or {}
+    rows = [
+        row
+        for row in resources.get("timeline") or []
+        if start <= row["t"] <= start + seconds
+    ]
+    out = {}
+    groups = resources.get("groups") or {}
+    for role in ("api", "motis", "photon"):
+        # From the samples, not the window's end: a container killed inside the window has
+        # no end reading, and its series up to the kill is exactly what is wanted.
+        values = groups.get(role) or {}
+        series = [(row["t"], row[role]) for row in rows if role in row]
+        if not series:
+            continue
+        field = (
+            "rssAnonBytes"
+            if any(sample.get("rssAnonBytes") is not None for _, sample in series)
+            else "anonBytes"
+        )
+        anon = [
+            (t, sample[field]) for t, sample in series if sample.get(field) is not None
+        ]
+        tail = [(t, value) for t, value in anon if t >= start + seconds * 2 / 3]
+        slope = None
+        if len(tail) >= 3 and tail[-1][0] > tail[0][0]:
+            mean_t = sum(t for t, _ in tail) / len(tail)
+            mean_v = sum(value for _, value in tail) / len(tail)
+            slope = sum((t - mean_t) * (value - mean_v) for t, value in tail) / sum(
+                (t - mean_t) ** 2 for t, _ in tail
+            )
+        files = [
+            s["rssFileBytes"] for _, s in series if s.get("rssFileBytes") is not None
+        ]
+        usage = [s["memBytes"] for _, s in series if s.get("memBytes") is not None]
+        out[role] = {
+            "anonSource": "process RssAnon" if field == "rssAnonBytes" else "cgroup anon (rss)",
+            "samples": len(anon),
+            "anonStartMiB": mib(anon[0][1]) if anon else None,
+            "anonMaxMiB": mib(max(value for _, value in anon)) if anon else None,
+            "anonEndMiB": mib(anon[-1][1]) if anon else None,
+            "anonSlopeLastThirdMiBPerHour": None if slope is None
+            else round(slope * 3600 / 2**20, 1),
+            "slopeWindowSeconds": round(tail[-1][0] - tail[0][0], 1) if len(tail) >= 2 else None,
+            "rssFileMaxMiB": mib(max(files)) if files else None,
+            "usageMaxMiB": mib(max(usage)) if usage else None,
+            "limitMiB": mib(values.get("limitBytes")),
+            "limitHitsMax": max(
+                (s["limitHits"] for _, s in series if s.get("limitHits") is not None),
+                default=None,
+            ),
+            "limitHits": values.get("limitHits"), "oomKills": values.get("oomKills"),
+        }  # fmt: skip
+    return out
 
 
 def recovery_text(recovery: dict | None) -> str | None:
@@ -824,6 +1023,79 @@ def summarize(evidence: dict) -> dict:
             for rep in reps
         },
     }  # fmt: skip
+    # Memory: each container's high-water. ``usagePeak`` is the cgroup's own lifetime
+    # maximum (it counts page cache, which the kernel can drop); ``anonPeak`` is the
+    # highest anonymous memory seen in any sample or phase boundary (cannot be dropped).
+    water: dict[str, dict] = {}
+    for rep in reps:
+        samples = [item.get("memory") or {} for item in rep.get("health", [])]
+        for result in _phase_results(rep["phases"]):
+            groups = (result.get("resources") or {}).get("groups") or {}
+            samples.append(
+                {
+                    role: {
+                        "memPeakBytes": values.get("memLifetimePeakBytes"),
+                        "anonBytes": values.get("anonPhasePeakBytes")
+                        or values.get("anonEndBytes"),
+                        "limitBytes": values.get("limitBytes"),
+                        "process": {
+                            "rssAnonBytes": values.get("processRssAnonPeakBytes")
+                        },
+                    }
+                    for role, values in groups.items()
+                }
+            )
+        sweep = (rep["phases"].get("memory-sweep") or {}).get("memory") or {}
+        samples.append(
+            {
+                role: {
+                    "anonBytes": (values.get("anonMaxMiB") or 0) * 2**20,
+                    "memPeakBytes": (values.get("usageMaxMiB") or 0) * 2**20,
+                }
+                for role, values in sweep.items()
+            }
+        )
+        for sample in samples:
+            for role, values in sample.items():
+                if role not in ("api", "motis", "photon"):
+                    continue
+                item = water.setdefault(
+                    role, {"usagePeak": 0, "anonPeak": 0, "rssAnonPeak": 0}
+                )
+                item["usagePeak"] = max(
+                    item["usagePeak"], values.get("memPeakBytes") or 0
+                )
+                item["anonPeak"] = max(item["anonPeak"], values.get("anonBytes") or 0)
+                item["rssAnonPeak"] = max(
+                    item["rssAnonPeak"],
+                    (values.get("process") or {}).get("rssAnonBytes") or 0,
+                )
+                item["limit"] = values.get("limitBytes") or item.get("limit")
+                item["limitHits"] = max(
+                    item.get("limitHits") or 0, values.get("limitHits") or 0
+                )
+    out["memoryHighWater"] = {
+        role: {
+            "limitMiB": mib(item.get("limit")), "usagePeakMiB": mib(item["usagePeak"]),
+            "anonPeakMiB": mib(item["anonPeak"]),
+            "processRssAnonPeakMiB": mib(item["rssAnonPeak"]) if item["rssAnonPeak"] else None,
+            "anonPeakShareOfLimit": round(item["anonPeak"] / item["limit"], 3)
+            if item.get("limit") else None,
+            "timesUsageReachedLimit": item.get("limitHits"),
+        }
+        for role, item in water.items()
+    }  # fmt: skip
+    out["kills"] = [
+        {"rep": rep["rep"]} | item for rep in reps for item in rep.get("kills", [])
+    ]
+    out["oomKills"] = sum(1 for item in out["kills"] if item.get("oomKilled"))
+    out["memorySweep"] = {
+        f"rep{rep['rep']}": {
+            key: rep["phases"]["memory-sweep"].get(key)
+            for key in ("count", "statuses", "survived", "seconds", "memory")
+        }
+        for rep in reps if "memory-sweep" in rep["phases"]
+    }  # fmt: skip
     out["apiReadySeconds"] = spread([rep["restart"].get("apiReadyS") for rep in reps])
     out["calibration"] = {
         "pythonLoopMsMin": spread(
@@ -849,6 +1121,15 @@ def summarize(evidence: dict) -> dict:
     return out
 
 
+def _phase_results(phases: dict):
+    """Every generator result of a repetition that carries a ``resources`` block."""
+    for kind in ("ladder", "classes"):
+        for result in phases.get(kind, {}).values():
+            yield from result.get("steps", [])
+    for kind in ("soak", "overload"):
+        yield from phases.get(kind, {}).values()
+
+
 def fixed_summary(result: dict) -> dict:
     """The headline facts of one fixed-rate run (soak, overload, recovery)."""
     overall, probes = result["overall"], result.get("probes", {})
@@ -860,6 +1141,7 @@ def fixed_summary(result: dict) -> dict:
     )  # fmt: skip
     readyz = probes.get("readyz", {})
     return {
+        "memory": result.get("memory"),
         "recovery": recovery_text(result.get("recovery")),
         "wedgedAfter": bool((result.get("healthAfter") or {}).get("wedged")),
         "offeredRps": result["offeredRps"],
@@ -975,7 +1257,8 @@ def main() -> int:
         "--shakedown", action="store_true", help="label: not publishable"
     )
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--phases", default=",".join(ALL_PHASES))
+    parser.add_argument("--phases", default=",".join(DEFAULT_PHASES),
+                        help=f"of {','.join(ALL_PHASES)}")  # fmt: skip
     parser.add_argument("--mixes", default="session,session@pools-repeat")
     parser.add_argument("--ladder-classes", default=DEFAULT_LADDER_CLASSES)
     parser.add_argument("--once-reps", type=int, default=1,
@@ -983,7 +1266,12 @@ def main() -> int:
     parser.add_argument("--service-count", type=int, default=150)
     parser.add_argument("--step-seconds", type=float, default=30)
     parser.add_argument("--warmup", type=float, default=5)
-    parser.add_argument("--soak-seconds", type=float, default=180)
+    parser.add_argument("--soak-seconds", type=float, default=180,
+                        help="per level; a memory verdict needs 2700 or more")  # fmt: skip
+    parser.add_argument("--soak-levels", default="50,80",
+                        help="percent of the first mix's maximum sustainable rate")  # fmt: skip
+    parser.add_argument("--memory-sweep-requests", default="C:/ot/perf/mem/hubs400.jsonl",
+                        help="request list of the optional memory-sweep phase")  # fmt: skip
     parser.add_argument("--overload-seconds", type=float, default=60)
     parser.add_argument("--recover-seconds", type=float, default=30,
                         help="ladder: wait this long for a journey to be answered again "
@@ -1103,130 +1391,154 @@ def main() -> int:
         for side in sides:
             side["evidence"]["prewarmSeconds"] = seconds
 
-    for rep in range(1, args.reps + 1):
-        # A,B then B,A then A,B ...: whichever source goes first meets colder engines, so
-        # the order alternates; requests and seed are the same for both within a repetition.
-        for side in sides if rep % 2 else sides[::-1]:
-            say(f"=== {side['label']} repetition {rep}/{args.reps}")
-            state = perf_stack.api_swap(
-                args.stack, side["src"], verify=args.startup_sequence and rep == 1
-            )
-            evidence = side["evidence"]
-            record = {
-                "rep": rep, "startedUtc": utc(), "source": state["source"],
-                "restart": state["restart"], "importCost": state["importCost"],
-                "apiStatus": api_status(state["hostUrls"]["api"]),
-                "neighbours": perf_stack.check_cpus(
-                    args.stack, perf_stack.parse_cpus(state["config"]["cpuset"]),
-                    perf_stack.parse_cpus(state["config"]["gen_cpuset"]), True,
-                ),
-                "calibration": [perf_stack.calibrate(state["config"]["cpuset"], args.image)],
-                "phases": {},
-            }  # fmt: skip
-            evidence["reps"].append(record)
-            done = record["phases"]
-            runner = Runner(
-                args,
-                state,
-                side["src"],
-                record,
-                out / f"{side['label']}-{stamp}-apilog",
-            )
-            evidence["slo"] = runner.slo()
-
-            def checkpoint(side=side, evidence=evidence):
-                evidence["summary"] = summarize(evidence)
-                side["partial"].write_text(json.dumps(evidence), encoding="utf-8")
-
-            if "golden" in phases and rep == 1:
-                done["golden"] = runner.golden(side["label"], out, stamp)
-                checkpoint()
-            if "service" in phases:
-                done["service"] = runner.service(single)
-                checkpoint()
-            if "ladder" in phases:
-                done["ladder"] = {}
-                for mix in mixes:
-                    done["ladder"][mix["name"]] = runner.ladder(
-                        f"mix/{mix['name']}", mix["classes"], args.start_rps, 1.5, rep
-                    )
-                    checkpoint()
-            once = rep <= args.once_reps
-            if "classes" in phases and once:
-                done["classes"] = {}
-                for name in [item for item in args.ladder_classes.split(",") if item]:
-                    if name == "hubs":
-                        continue  # in the hub block below
-                    start = 2 if name.startswith("journeys") else 10
-                    done["classes"][name] = runner.ladder(
-                        f"class/{name}", {name: single[name]}, start, 2.0, rep
-                    )
-                    checkpoint()
-            primary = done.get("ladder", {}).get(mixes[0]["name"]) if mixes else None
-            peak = primary["maxSustainableRps"] if primary else 0
-            if peak > 0 and once:
-                done["fixedRateBasis"] = {
-                    "mix": mixes[0]["name"], "maxSustainableRps": peak,
-                    "ladderUsable": primary["valid"] and primary["bracketResolved"],
+    aborted = None
+    try:
+        for rep in range(1, args.reps + 1):
+            # A,B then B,A then A,B ...: whichever source goes first meets colder engines, so
+            # the order alternates; requests and seed are the same for both within a repetition.
+            for side in sides if rep % 2 else sides[::-1]:
+                say(f"=== {side['label']} repetition {rep}/{args.reps}")
+                state = perf_stack.api_swap(
+                    args.stack, side["src"], verify=args.startup_sequence and rep == 1
+                )
+                evidence = side["evidence"]
+                record = {
+                    "rep": rep, "startedUtc": utc(), "source": state["source"],
+                    "restart": state["restart"], "importCost": state["importCost"],
+                    "apiStatus": api_status(state["hostUrls"]["api"]),
+                    "neighbours": perf_stack.check_cpus(
+                        args.stack, perf_stack.parse_cpus(state["config"]["cpuset"]),
+                        perf_stack.parse_cpus(state["config"]["gen_cpuset"]), True,
+                    ),
+                    "calibration": [perf_stack.calibrate(state["config"]["cpuset"], args.image)],
+                    "phases": {},
                 }  # fmt: skip
-                classes = mixes[0]["classes"]
-                if "soak" in phases:
-                    done["soak"] = {
-                        f"{share}%": runner.fixed(
-                            f"soak/{share}%",
-                            classes,
-                            peak * share / 100,
-                            args.soak_seconds,
+                evidence["reps"].append(record)
+                done = record["phases"]
+                runner = Runner(
+                    args,
+                    state,
+                    side["src"],
+                    record,
+                    out / f"{side['label']}-{stamp}-apilog",
+                )
+                evidence["slo"] = runner.slo()
+                record["containersAtStart"] = runner.containers()
+                record["memoryAtStart"] = runner.memory()
+
+                def checkpoint(side=side, evidence=evidence):
+                    evidence["summary"] = summarize(evidence)
+                    side["partial"].write_text(json.dumps(evidence), encoding="utf-8")
+
+                if "golden" in phases and rep == 1:
+                    done["golden"] = runner.golden(side["label"], out, stamp)
+                    checkpoint()
+                if "service" in phases:
+                    done["service"] = runner.service(single)
+                    checkpoint()
+                if "ladder" in phases:
+                    done["ladder"] = {}
+                    for mix in mixes:
+                        done["ladder"][mix["name"]] = runner.ladder(
+                            f"mix/{mix['name']}",
+                            mix["classes"],
+                            args.start_rps,
+                            1.5,
                             rep,
                         )
-                        for share in (50, 80)
-                    }
-                    checkpoint()
-                if "overload" in phases:
-                    # Overload is last of the ordinary phases: it is the one most likely to
-                    # leave the API damaged. Its end starts the recovery watch; the health
-                    # check after it restarts a wedged API before the 50% run.
-                    done["overload"] = {
-                        "150%": runner.fixed(
-                            "overload/150%", classes, peak * 1.5, args.overload_seconds, rep,
-                            sliceS=10,
-                            recoveryWatch=runner.watch(args.overload_recover_seconds, 5.0),
+                        checkpoint()
+                once = rep <= args.once_reps
+                if "classes" in phases and once:
+                    done["classes"] = {}
+                    for name in [
+                        item for item in args.ladder_classes.split(",") if item
+                    ]:
+                        if name == "hubs":
+                            continue  # in the hub block below
+                        start = 2 if name.startswith("journeys") else 10
+                        done["classes"][name] = runner.ladder(
+                            f"class/{name}", {name: single[name]}, start, 2.0, rep
                         )
+                        checkpoint()
+                primary = (
+                    done.get("ladder", {}).get(mixes[0]["name"]) if mixes else None
+                )
+                peak = primary["maxSustainableRps"] if primary else 0
+                if peak > 0 and once:
+                    done["fixedRateBasis"] = {
+                        "mix": mixes[0]["name"], "maxSustainableRps": peak,
+                        "ladderUsable": primary["valid"] and primary["bracketResolved"],
                     }  # fmt: skip
-                    checkpoint()
-                    done["overload"]["recovery50%"] = runner.fixed(
-                        "overload/recovery",
-                        classes,
-                        peak * 0.5,
-                        30,
-                        rep,
-                        warmupS=0,
-                        sliceS=5,
+                    classes = mixes[0]["classes"]
+                    if "soak" in phases:
+                        done["soak"] = {
+                            f"{share:g}%": runner.fixed(
+                                f"soak/{share:g}%",
+                                classes,
+                                peak * share / 100,
+                                args.soak_seconds,
+                                rep,
+                            )
+                            for share in [
+                                float(x) for x in args.soak_levels.split(",") if x
+                            ]
+                        }
+                        checkpoint()
+                    if "overload" in phases:
+                        # Overload is last of the ordinary phases: it is the one most likely to
+                        # leave the API damaged. Its end starts the recovery watch; the health
+                        # check after it restarts a wedged API before the 50% run.
+                        done["overload"] = {
+                            "150%": runner.fixed(
+                                "overload/150%", classes, peak * 1.5, args.overload_seconds, rep,
+                                sliceS=10,
+                                recoveryWatch=runner.watch(args.overload_recover_seconds, 5.0),
+                            )
+                        }  # fmt: skip
+                        checkpoint()
+                        done["overload"]["recovery50%"] = runner.fixed(
+                            "overload/recovery",
+                            classes,
+                            peak * 0.5,
+                            30,
+                            rep,
+                            warmupS=0,
+                            sliceS=5,
+                        )
+                        checkpoint()
+                if hubs and ("service" in phases or ("classes" in phases and once)):
+                    runner.restart("a fresh API process for the hub block")
+                    if "service" in phases:
+                        done.setdefault("service", {}).update(runner.service(hubs))
+                        checkpoint()
+                    if (
+                        "classes" in phases
+                        and once
+                        and "hubs" in args.ladder_classes.split(",")
+                    ):
+                        done.setdefault("classes", {})["hubs"] = runner.ladder(
+                            "class/hubs", hubs, 1, 2.0, rep
+                        )
+                        checkpoint()
+                if "memory-sweep" in phases and once:
+                    done["memory-sweep"] = runner.memory_sweep(
+                        Path(args.memory_sweep_requests)
                     )
                     checkpoint()
-            if hubs and ("service" in phases or ("classes" in phases and once)):
-                runner.restart("a fresh API process for the hub block")
-                if "service" in phases:
-                    done.setdefault("service", {}).update(runner.service(hubs))
-                    checkpoint()
-                if (
-                    "classes" in phases
-                    and once
-                    and "hubs" in args.ladder_classes.split(",")
-                ):
-                    done.setdefault("classes", {})["hubs"] = runner.ladder(
-                        "class/hubs", hubs, 1, 2.0, rep
-                    )
-                    checkpoint()
-            record["calibration"].append(
-                perf_stack.calibrate(runner.state["config"]["cpuset"], args.image)
-            )
-            record["finishedUtc"] = utc()
-            checkpoint()
+                record["calibration"].append(
+                    perf_stack.calibrate(runner.state["config"]["cpuset"], args.image)
+                )
+                record["finishedUtc"] = utc()
+                checkpoint()
+    except EngineDied as exc:
+        # Nothing more can be measured on this stack; what was measured is still written.
+        aborted = str(exc)
+        say(f"ABORTED: {aborted}")
 
     for side in sides:
         evidence = side["evidence"]
         evidence["finishedUtc"] = utc()
+        evidence["aborted"] = aborted
         evidence["summary"] = summarize(evidence)
         with open(side["path"], "x", encoding="utf-8", newline="\n") as sink:
             json.dump(evidence, sink, indent=1, ensure_ascii=False)
@@ -1235,13 +1547,13 @@ def main() -> int:
         print(json.dumps(evidence["summary"].get("maxSustainableRps"), indent=1))
         if evidence["summary"].get("concurrentUsers"):
             print(json.dumps(evidence["summary"]["concurrentUsers"], indent=1))
-    if not args.keep_stack:
+    if not args.keep_stack and not aborted:
         perf_stack.stack_down(args.stack, volumes=False, images=False)
     if len(sides) > 1:
         import perf_compare
 
         perf_compare.report([side["path"] for side in sides])
-    return 0
+    return 3 if aborted else 0
 
 
 if __name__ == "__main__":

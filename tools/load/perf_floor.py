@@ -183,12 +183,18 @@ def drive(args) -> int:
 
 
 def stop_proxies(_args=None) -> int:
-    """End the proxies this tool started in the generator container (by command line)."""
+    """End the proxies this tool started in the generator container (by command line).
+
+    The container may see the host's process ids (``--pid host``): only processes of this
+    container's own cgroup are considered, never another stack's proxies."""
+    own = Path("/proc/self/cgroup").read_text()
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) == os.getpid():
             continue
         try:
             command = Path(f"/proc/{entry}/cmdline").read_bytes()
+            if Path(f"/proc/{entry}/cgroup").read_text() != own:
+                continue
         except OSError:
             continue
         if b"engine_proxy.py" in command and b"serve" in command:
