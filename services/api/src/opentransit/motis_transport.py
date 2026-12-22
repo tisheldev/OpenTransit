@@ -3,10 +3,22 @@
 MOTIS answers every successful request without ``Content-Length`` or chunked encoding and
 closes the socket, so httpx's default transport (httpcore's pool, h11's state machine, anyio's
 stream and cancel scopes) can never reuse a connection to it and is overhead on every call.
-This transport opens a plain TCP connection per request, sends the request exactly as httpx
-built it, and streams the response back to httpx, which keeps doing everything above the
-transport: URL and header construction, content decoding, timeout configuration, exception
-context. Plain ``http://`` only; no proxies, TLS, HTTP/2, upgrades or connection reuse.
+Photon and its index admin do keep connections alive, but the pool that would reuse them
+loses one whenever a call is cancelled in the wrong event-loop turn, as a request deadline
+does, until every call ends in a pool timeout (httpcore 1.0.9; the tests keep a canary), and
+a new loopback connection costs Photon less CPU than the pool costs this process per call.
+
+So every engine call gets its own plain TCP connection: the request goes out exactly as httpx
+built it, the response is streamed back to httpx, which keeps doing everything above the
+transport (URL and header construction, content decoding, timeout configuration, exception
+context), and the socket is closed here, without awaiting anything, when the response ends
+or its caller lets go of it. Plain ``http://`` only; no proxies, TLS, HTTP/2, upgrades or
+connection reuse.
+
+The engines are reached over loopback, where Linux reuses a local port a second after its
+connection closed. Over a routed address every connection this side closes first (each
+Photon call) holds its port for a minute: past roughly 470 calls a second to one engine,
+connects fail (measured: 28,233 calls in 22 s, then ``ConnectError``).
 
 It is a drop-in for ``httpx.AsyncHTTPTransport`` only because it fails the same way. The
 rules below mirror the installed httpx 0.28 / httpcore 1.0 / h11 0.16 / anyio 4 stack, and

@@ -50,9 +50,13 @@ $PY tools/load/perf_stack.py export --commit c925b2a --out $B
 # baseline alone, all phases, three repetitions
 $PY tools/load/perf_run.py --label base --tree $B --corpus $C --out $E --cpu 2 --gen-cpus 3-4
 
-# baseline against a candidate (this checkout), interleaved on the same warm engines
+# baseline against a candidate (this checkout), interleaved on the same warm engines;
+# --overload-reps 5 repeats overload and its recovery in every repetition so they pair
+# (class ladders, soak and the hub ladder stay in the first --once-reps repetitions)
 $PY tools/load/perf_run.py --label base --tree $B --label-b cand --tree-b . \
-    --corpus $C --out $E --cpu 2 --gen-cpus 3-4 --reps 5
+    --corpus $C --out $E --cpu 2 --gen-cpus 3-4 --reps 5 --overload-reps 5
+# a stack left by --keep-stack is used again with --reuse-stack, or removed first:
+$PY tools/load/perf_stack.py down --stack h1 --volumes --images
 
 # memory: a soak long enough to mean something (45 minutes or more per source, on pools
 # that do not repeat within it), and the sweep of heavy pages against a fresh API

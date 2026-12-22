@@ -1306,6 +1306,9 @@ def main() -> int:
     parser.add_argument("--ladder-classes", default=DEFAULT_LADDER_CLASSES)
     parser.add_argument("--once-reps", type=int, default=1,
                         help="repetitions that also run classes, soak and overload")  # fmt: skip
+    parser.add_argument("--overload-reps", type=int,
+                        help="repetitions that run overload and its recovery (default: "
+                        "--once-reps); give --reps to pair recovery in every repetition")  # fmt: skip
     parser.add_argument("--service-count", type=int, default=150)
     parser.add_argument("--step-seconds", type=float, default=30)
     parser.add_argument("--warmup", type=float, default=5)
@@ -1531,13 +1534,14 @@ def main() -> int:
                     done.get("ladder", {}).get(mixes[0]["name"]) if mixes else None
                 )
                 peak = primary["maxSustainableRps"] if primary else 0
-                if peak > 0 and once:
+                over = rep <= (args.overload_reps or args.once_reps)
+                if peak > 0 and (once or over):
                     done["fixedRateBasis"] = {
                         "mix": mixes[0]["name"], "maxSustainableRps": peak,
                         "ladderUsable": primary["valid"] and primary["bracketResolved"],
                     }  # fmt: skip
                     classes = mixes[0]["classes"]
-                    if "soak" in phases:
+                    if "soak" in phases and once:
                         done["soak"] = {
                             f"{share:g}%": runner.fixed(
                                 f"soak/{share:g}%",
@@ -1551,7 +1555,7 @@ def main() -> int:
                             ]
                         }
                         checkpoint()
-                    if "overload" in phases:
+                    if "overload" in phases and over:
                         # Overload is last of the ordinary phases: it is the one most likely to
                         # leave the API damaged. Its end starts the recovery watch; the health
                         # check after it restarts a wedged API before the 50% run.

@@ -178,6 +178,18 @@ def report(paths: list, output: Path | None = None, noise: float = 0.03) -> dict
             + ", ".join(repeated)
         )
     out["laddersWithRepeatedRequests"] = repeated
+    excluded = sorted(
+        f"{item['label']} {name} repetition {entry.get('rep')}"
+        for item in files
+        for name, row in item.get("summary", {}).get("maxSustainableRps", {}).items()
+        for entry in row.get("excludedRepetitions") or []
+    )
+    if excluded:
+        print(
+            "NOTE: ladder repetitions left out of 'max sustainable rps' (run not valid, or "
+            "the bracket was not resolved within --max-steps): " + ", ".join(excluded)
+        )
+    out["laddersExcluded"] = excluded
     if any(out["shakedown"]):
         print(
             "NOTE: at least one file is a SHAKEDOWN run; its numbers are not publishable"
