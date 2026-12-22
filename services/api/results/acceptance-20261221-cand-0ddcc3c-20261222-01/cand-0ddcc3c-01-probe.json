@@ -1,0 +1,417 @@
+{
+  "generationId": "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2",
+  "scheduleComponentGenerationId": "6bb6d9fd5cff2975348726192ad73d72801f39a064f644ee716d231cecab7b19",
+  "engineOrigin": "http://127.0.0.1:8080",
+  "status": "passed",
+  "checkedAt": "2026-12-22T07:11:18.544601+00:00",
+  "journeys": [
+    {
+      "id": "J01",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "46033734816a77c6c5878599755a8d8842b5537e24b7e094290906f7ee5b8029",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 3,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:04:00Z",
+            "scheduledEndTime": "2026-12-21T06:25:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-21T06:06:00Z",
+            "scheduledEndTime": "2026-12-21T06:26:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-21T06:14:00Z",
+            "scheduledEndTime": "2026-12-21T06:33:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J04",
+      "status": "passed",
+      "departureTime": "2026-12-23T18:30:00+02:00",
+      "sourceDepartureTime": "2026-09-30T18:30:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "c168f25c61c69b54a0e53727fa57c03f52dbf1974fb3fe06087968186694b00e",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 6,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T16:31:00Z",
+            "scheduledEndTime": "2026-12-23T17:06:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T16:33:00Z",
+            "scheduledEndTime": "2026-12-23T17:11:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-23T16:38:00Z",
+            "scheduledEndTime": "2026-12-23T17:16:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-23T16:40:00Z",
+            "scheduledEndTime": "2026-12-23T17:24:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T16:42:00Z",
+            "scheduledEndTime": "2026-12-23T17:17:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T16:44:00Z",
+            "scheduledEndTime": "2026-12-23T17:22:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J11",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "f06f4dd6f6f4959008040d9a9aed1c662174b2e7716775af1794d2c515e91ae0",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 2,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:12:00Z",
+            "scheduledEndTime": "2026-12-21T07:35:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:26:00Z",
+            "scheduledEndTime": "2026-12-21T07:52:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J12",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "dce5b276155422035fee115e4c7aef55de1bec650a70414d57f682017635a1b8",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 2,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-21T06:02:00Z",
+            "scheduledEndTime": "2026-12-21T06:51:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-21T06:17:00Z",
+            "scheduledEndTime": "2026-12-21T07:05:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J15",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "7605f55ff497ee389b288b0fa9002d1f3cab5c8337b3823c920a837babc80f64",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 3,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-21T06:08:00Z",
+            "scheduledEndTime": "2026-12-21T08:16:00Z"
+          },
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-21T06:17:00Z",
+            "scheduledEndTime": "2026-12-21T08:40:00Z"
+          },
+          {
+            "legCount": 9,
+            "transfers": 3,
+            "scheduledStartTime": "2026-12-21T06:17:00Z",
+            "scheduledEndTime": "2026-12-21T08:38:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J16",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "ba4448964f7a8f086b9b3fba780d706930dded0d28598cfa765dc6af183eef31",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 2,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-21T06:05:00Z",
+            "scheduledEndTime": "2026-12-21T07:40:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:26:00Z",
+            "scheduledEndTime": "2026-12-21T07:52:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J19",
+      "status": "passed",
+      "departureTime": "2026-12-21T08:00:00+02:00",
+      "sourceDepartureTime": "2026-10-05T08:00:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "5bafc540cd01605b1606687a5598f8a8104e9203d2559a94cee44abb2a7f48ad",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 5,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:03:00Z",
+            "scheduledEndTime": "2026-12-21T07:14:00Z"
+          },
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-21T06:03:00Z",
+            "scheduledEndTime": "2026-12-21T06:57:00Z"
+          },
+          {
+            "legCount": 9,
+            "transfers": 3,
+            "scheduledStartTime": "2026-12-21T06:07:00Z",
+            "scheduledEndTime": "2026-12-21T07:01:00Z"
+          },
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-21T06:08:00Z",
+            "scheduledEndTime": "2026-12-21T07:07:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-21T06:16:00Z",
+            "scheduledEndTime": "2026-12-21T07:36:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J21",
+      "status": "passed",
+      "departureTime": "2026-12-22T23:40:00+02:00",
+      "sourceDepartureTime": "2026-10-06T23:40:00+03:00",
+      "expectedOutcome": "route",
+      "httpStatus": 200,
+      "responseSha256": "b7bd680a4ced164a9bfda821410881bc8e66979cd126e988115ca695ba20267b",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 2,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-22T21:45:00Z",
+            "scheduledEndTime": "2026-12-22T22:05:00Z"
+          },
+          {
+            "legCount": 3,
+            "transfers": 0,
+            "scheduledStartTime": "2026-12-22T22:36:00Z",
+            "scheduledEndTime": "2026-12-22T22:56:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J22",
+      "status": "passed",
+      "departureTime": "2026-12-23T02:30:00+02:00",
+      "sourceDepartureTime": "2026-09-30T02:30:00+03:00",
+      "expectedOutcome": "either",
+      "httpStatus": 200,
+      "responseSha256": "dab2b97e13b6edfe929d97393806cdff538577faedfc1a000037a8ccdbe0f6f7",
+      "structure": {
+        "outcome": "route",
+        "itineraryCount": 3,
+        "directCount": 0,
+        "itineraries": [
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T00:39:00Z",
+            "scheduledEndTime": "2026-12-23T02:18:00Z"
+          },
+          {
+            "legCount": 5,
+            "transfers": 1,
+            "scheduledStartTime": "2026-12-23T02:57:00Z",
+            "scheduledEndTime": "2026-12-23T03:38:00Z"
+          },
+          {
+            "legCount": 7,
+            "transfers": 2,
+            "scheduledStartTime": "2026-12-23T02:57:00Z",
+            "scheduledEndTime": "2026-12-23T03:23:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "J23",
+      "status": "passed",
+      "departureTime": "2026-12-23T02:30:00+02:00",
+      "sourceDepartureTime": "2026-09-30T02:30:00+03:00",
+      "expectedOutcome": "no_route",
+      "httpStatus": 200,
+      "responseSha256": "ae2e96f64aad9be51cb72f00ec79e9a01faa1aacc58b2457f03c2275d0dfc4f0",
+      "structure": {
+        "outcome": "no_route",
+        "itineraryCount": 0,
+        "directCount": 0,
+        "itineraries": []
+      }
+    }
+  ],
+  "journeyIds": [
+    "J01",
+    "J04",
+    "J11",
+    "J12",
+    "J15",
+    "J16",
+    "J19",
+    "J21",
+    "J22",
+    "J23"
+  ],
+  "caseCount": 10,
+  "corpusSha256": "60316ab496c60d8e598ea4d91d1e4e44eb4a5dd8bd0175a5bf70c3d703c6cd92",
+  "warnings": [],
+  "structuralOnly": true,
+  "humanH3Approval": false,
+  "sourceFreshness": {
+    "state": "current",
+    "basis": "sourceCheckedAt",
+    "checkedAt": "2026-12-21T21:24:38.986379+00:00",
+    "policy": "accepts the states /readyz serves (current, aging, stale); rejects expired"
+  },
+  "engineDigest": "sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330",
+  "graphTreeSha256": "cddf05a9376c341548107bf76b322c0adb5a7c21f0db5f47808d4dd2680dcbcc",
+  "configSha256": "521b1cf5e931dd0170abdaf5b805b3f68d53dfc801ece7ed0e1951e6265289a3",
+  "referenceSha256": "b35e5465a07f1e17560cc5eb76094bc828d08d877b4c5dee362e7e815f7357ec",
+  "addressArtifactIdentity": "cbb0998e9ca380a9112c03750d72758337551b89c3f13fde8df2f170cd6e9480",
+  "sourceDumpSha256": "d399a6cf3508bab753353479e3c110724cd896186299659e7918baee20de57ac",
+  "catalogSha256": "920e1f72aaf192fff0b1635ca4f931b36003f040a562cdab2cc137c8b498f678",
+  "attestationSha256": "e090a175a42fedfae0a9f87c2ad04454a3693ada0fd864c2d64d0947d4d86fd5",
+  "indexUuid": "29OrJwUUQumuGAfvbAnN5g",
+  "clusterUuid": "VNXtTa4mScGVn1lxsohFdw",
+  "documentCount": 242463,
+  "probes": [
+    {
+      "lat": 32.1719514,
+      "lon": 34.8005933,
+      "osmId": "114162322",
+      "osmType": "N"
+    },
+    {
+      "lat": 31.7810654505923,
+      "lon": 35.217747382675384,
+      "osmId": "4705680",
+      "osmType": "W"
+    }
+  ],
+  "referenceCounts": {
+    "agencies": 36,
+    "calendar_exceptions": 0,
+    "calendar_rules": 32823,
+    "clock_profile_calls": 7111589,
+    "clock_profiles": 192195,
+    "localities": 283,
+    "locality_names": 2223,
+    "pattern_stops": 244870,
+    "patterns": 8083,
+    "route_stops": 240067,
+    "routes": 7953,
+    "stop_localities": 34898,
+    "stops": 35385,
+    "translations": 102881,
+    "trip_profiles": 307135
+  },
+  "referenceContentCheck": {
+    "check": "content-sha256",
+    "sha256": "b35e5465a07f1e17560cc5eb76094bc828d08d877b4c5dee362e7e815f7357ec",
+    "contentSha256": "bd5557a1dcad1cff7926532dc64e3a3c03fa4a47f0910eb20edfec3cbb43bf12",
+    "schemaVersion": 3,
+    "timingPolicy": {
+      "policyId": "motis-minute-bracket-v1",
+      "version": 1,
+      "resolutionSeconds": 60,
+      "motisSourceCommit": "061857d38a375248ae62b4ce722753368a75e474",
+      "nigiriSourceCommit": "0a08a1c09dad25c5d892b2fd7166b03e82d62970",
+      "firstArrivalProjected": false,
+      "finalDepartureProjected": false
+    }
+  },
+  "probeClass": "real"
+}

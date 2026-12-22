@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "kind": "api-perf-local-summary",
+  "recordedAt": "2026-12-22",
+  "scope": "Local Docker on one developer PC (Docker Desktop VM, cgroup v1), containers capped to the 1 vCPU / 3 GiB task shape. Nothing here was measured on AWS or Fargate. Engine-only numbers are not full-stack capacity. Raw recordings, logs and scripts are outside Git under C:/ot/perf/ on that PC.",
+  "rule": "Responses must stay identical to the baseline: nothing that can change an itinerary, a ranking or a response shape.",
+  "sources": {
+    "baseline": {"commit": "c925b2a", "image": "built from its own services/api/Dockerfile and uv.lock"},
+    "candidate": {"commit": "0ddcc3c", "branch": "claude/server-perf-optimization-e0738e", "image": "built from its own services/api/Dockerfile and uv.lock (adds uvloop, UVICORN_HTTP=h11, three MALLOC_* settings)"}
+  },
+  "identity": {
+    "status": "measured",
+    "engineFaultSuite": {"candidate": "0ddcc3c", "scenarios": 23, "differing": 0, "against": "baseline recording, pinned clock 2026-11-15T10:00+02:00, generation 20261114"},
+    "goldenDiff": {"candidate": "0ddcc3c", "responses": 6164, "differences": 0, "corpus": "harness corpus v1 golden, one connection"},
+    "unitSuite": {"candidate": "0ddcc3c", "passed": 1826, "skipped": 20},
+    "independentChecks": [
+      {"area": "stop search", "compared": 284229, "result": "no route-reachable difference"},
+      {"area": "journeys", "compared": 1483549, "result": "one exception-order difference found, fixed in 0dc90c7"},
+      {"area": "timetable", "compared": 357000, "result": "two serialization differences found, fixed in 3d2ce04"},
+      {"area": "engine connection fix (DetachedTransport)", "result": "changed error answers and could still wedge; removed in c22cbb2 and replaced by a one-connection-per-request transport"}
+    ],
+    "notRun": ["hardened multi-clock golden gate on 0ddcc3c", "golden diff on harness corpus v2"],
+    "knownDeviations": [
+      "The array nesting depth at which an engine field exhausts the stack moved by about five levels (around 960-968).",
+      "Five fault scenarios make extra engine calls (read-ahead) with identical responses.",
+      "Off loopback, client-closed engine connections hold a local port for 60 s; about 470 engine calls per second sustained is the limit there. The production task uses 127.0.0.1."
+    ]
+  },
+  "memory": {
+    "status": "measured",
+    "limitMiB": 512,
+    "unit": "RssAnon of the API process, MiB",
+    "rows": [
+      {"case": "fresh after /readyz", "baseline": 298, "candidateBeforeBounds": "328-344", "candidate": 232},
+      {"case": "mixed traffic, 20,000 requests", "baseline": "480, alive", "candidateBeforeBounds": "OOM-killed", "candidate": 335},
+      {"case": "400 hub stops/{id}/lines pages", "baseline": "OOM-killed after 117 pages", "candidateBeforeBounds": "385-394", "candidate": 264},
+      {"case": "60 minutes mixed", "baseline": "OOM-killed at about 40 min", "candidateBeforeBounds": "OOM-killed in under 7 min", "candidate": "364 at 62 min, 308,673 requests, no kill; last-20-min slope +4.9 MiB/h"}
+    ],
+    "computedNotMeasured": "About 455 MiB with all 16 planning slots on the heaviest boards. Many uncached hub pages rendered at once in the 40-thread pool can still exceed the limit; a render cap exists on branch worktree-agent-a34592258601d42fe and is not merged.",
+    "unmeasured": "How Fargate (cgroup v2) charges page cache of the 2.6 GB reference database against the limit."
+  },
+  "acceptance": {
+    "status": "measured; structural checks only, not H3 or H4 approval",
+    "generation": "20261221, real clock, two CPUs per container",
+    "candidateRun": "acceptance-20261221-cand-0ddcc3c-20261222-01/cand-0ddcc3c-01-summary.json",
+    "baseline": {"status": "PASS", "apiHealthyAfterSeconds": 201.6, "wallSeconds": 507.4, "searchTop1": 144, "searchTop5": 163, "searchTotal": 183},
+    "candidate": {"status": "PASS", "apiHealthyAfterSeconds": 45.2, "wallSeconds": 351.4, "searchTop1": 144, "searchTop5": 163, "searchTotal": 183},
+    "comparison": "The 29 routing review responses, walk caps, demo journey and search records are equal apart from request ids, timestamps, ports and timings. The ten probe journeys match in status and structure; their raw engine-body hashes differ between the runs and two baseline probes were not run to attribute that."
+  },
+  "engineLimits": {
+    "status": "measured locally; the verifier gain depends on page-cache accounting not confirmed on Fargate",
+    "previous": {"motis": 1280, "photon": 768, "verifier": 320, "photonHeap": "-Xms256m -Xmx512m"},
+    "merged": {"motis": 704, "photon": 512, "verifier": 1152, "photonHeap": "-Xms160m -Xmx160m -XX:+UseSerialGC"},
+    "taskStartToReadySeconds": {"previous": [107, 107, 127], "merged": [73, 74, 76, 87], "note": "one CPU, bounded API image"},
+    "requests": "15,000 requests x 3 runs: all 200, 0 body differences against the previous limits",
+    "twoGiB": "Ran locally without a kill (62,000 requests); Photon fills a 448 MiB limit, startup loses the verifier gain, and nothing is confirmed on Fargate. Not adopted."
+  },
+  "shakedownOnly": {
+    "status": "NOT evidence for a claim: short runs on a shared, busy machine, small corpus v1 unless stated",
+    "apiCpuMsPerRequest": {"journeys": {"baseline": 21, "candidate": 12}, "departures": {"baseline": 157, "candidate": 46}, "nearbyDepartures": {"baseline": 154, "candidate": 47}, "stopLines": {"baseline": 51, "candidate": 13}},
+    "hubBoardsAnswered200": {"baseline": "60-75% of the 20 busiest", "candidate": "100%"},
+    "candidateSessionMixRps": {"corpusV1": "33-38, inflated by replayed requests and too few busy-stop boards", "corpusV2": "14 and 18, no replays", "baselineOnV2": "not measured"}
+  },
+  "officialRun": {
+    "status": "not complete when this file was written",
+    "command": "tools/load/perf_run.py --label base --tree <c925b2a export> --label-b cand --tree-b <0ddcc3c export> --corpus <corpus v2> --cpu 2 --gen-cpus 4-5 --reps 5 --overload-reps 5",
+    "output": "C:/ot/perf/harness/evidence/ (outside Git); compare with tools/load/perf_compare.py"
+  },
+  "baselineDefectsFound": [
+    "A cancelled engine call strands its pooled connection (httpcore 1.0.9); at 100 stranded connections every engine route answers 504 and /readyz 503 until restart.",
+    "The API is OOM-killed at its 512 MiB limit by ordinary mixed traffic (about 40 minutes) and by 117 hub lines pages.",
+    "Boards for 91 of the 100 busiest stops time out on one CPU.",
+    "A departAt time with non-zero seconds loses its walk-only itinerary (the engine floors to the minute and the API rejects the early leg); when the walk was the only answer the request fails with 503 ENGINE_INVALID_RESPONSE. The web client's 'now' sends seconds. Present in the candidate too; not fixed because the fix changes responses."
+  ],
+  "ruledOut": [
+    "ARM64: MOTIS street routing differs under emulation, so identity could not be shown.",
+    "httptools parser: responses are not byte-identical to h11.",
+    "MOTIS timeout parameter: returns partial results."
+  ]
+}
