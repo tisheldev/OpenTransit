@@ -32,4 +32,11 @@ ENV UVICORN_TIMEOUT_KEEP_ALIVE=75
 # malformed and unusual requests differently (other 400 bodies, no 16 KiB head limit,
 # missing Host accepted). Changing the parser is a decision about those responses.
 ENV UVICORN_HTTP=h11
+# glibc gives every thread that allocates while another holds the lock its own arena, and
+# an arena keeps what its thread once used. The request threads (SQLite reads) come and go,
+# so with the default of eight arenas a core the process spread the same live data over
+# up to twelve of them; two (the main one and one shared by the threads) held 30 MiB less
+# after twenty thousand mixed requests at the same CPU per request. One arena was no
+# smaller than two. Read by glibc at start, so it applies to any command run in the image.
+ENV MALLOC_ARENA_MAX=2
 CMD ["/app/.venv/bin/uvicorn", "opentransit.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "info"]

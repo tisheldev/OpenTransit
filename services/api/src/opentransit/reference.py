@@ -89,9 +89,16 @@ LOCALITY_TABLES = ("localities", "locality_names", "stop_localities")
 # concurrent ones are opened on demand and closed after use. The memory map and page
 # cache are per connection and bounded; the reference is immutable, so mapped pages are
 # clean and reclaimable.
+#
+# The page cache is private memory of the process, held per connection for as long as the
+# connection lives, and every read here already comes through the memory map. At 16 MiB
+# a connection the idle pool and the request threads' own connections held 60 MiB more
+# after twenty thousand mixed requests than at 2 MiB, for no measurable CPU: the
+# heaviest stop page read in 4.5 ms either way, a stop or a pattern page in 0.05 ms
+# (1 MiB costs the stop page about a tenth more).
 CONNECTION_POOL_IDLE = 4
 CONNECTION_MMAP_BYTES = 256 * 1024 * 1024
-CONNECTION_CACHE_KIB = 16 * 1024
+CONNECTION_CACHE_KIB = 2 * 1024
 # Stop details kept per generation for in-process callers (departures look up stations).
 # An ordinary stop's detail is about 4 KB and a national hub's up to 440 KB (every route it
 # serves), so the entries are also bounded by what they hold: 256 ordinary stops are about

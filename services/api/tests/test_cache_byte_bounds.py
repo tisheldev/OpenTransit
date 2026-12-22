@@ -8,10 +8,13 @@ refused is simply computed again with the same result.
 """
 
 import random
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
+from opentransit import reference as reference_module
 from opentransit import search_cache
 from opentransit import stop_search as stop_search_module
 from opentransit.search_cache import GeocoderCaches, ResultCache, approx_bytes
@@ -192,3 +195,13 @@ def test_superset_memo_is_bounded_by_the_bytes_of_its_row_lists(monkeypatch):
 class _NeverRemembers(dict):
     def __setitem__(self, key, value):
         pass
+
+
+def test_image_limits_the_allocator_arenas_and_connections_keep_a_small_page_cache():
+    """The two process-wide settings of the memory budget stay where the budget put them."""
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert re.search(r"^ENV MALLOC_ARENA_MAX=2$", text, re.MULTILINE)
+    # Per connection, and a request thread may hold its own: 2 MiB each, not 16.
+    assert reference_module.CONNECTION_CACHE_KIB == 2 * 1024
+    assert reference_module.CONNECTION_POOL_IDLE == 4
