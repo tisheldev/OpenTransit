@@ -44,6 +44,28 @@ Baseline answers are cached in ``--cache-dir`` (default: ``cache`` beside the ou
 directory), keyed by the exact request, so a rebuild sends nothing and reproduces the files.
 ``--cache refresh`` asks the baseline again; ``--cache off`` uses no cache.
 
+Guard (``--guard-every N``)
+    A long validation can break the baseline it asks: an API whose engine connections are
+    used up answers every engine request with a timeout, and one killed for memory answers
+    nothing; either would be written into the pools as "the baseline cannot answer this".
+    With the guard, requests are validated ``N`` units at a time and the baseline is looked
+    at after each group that sent anything: a journey it answered when the build started,
+    ``/readyz`` and, with ``--guard-container``, the server's open sockets. If the look
+    fails, ``--guard-restart`` (a shell command) restarts the baseline, the group's answers
+    are forgotten (cache included) and the group is validated again; a group that fails
+    twice is halved, and a single request that fails twice on a freshly started baseline
+    is kept as dropped with status 599 ``BASELINE_FAILED``. Sockets above
+    ``GUARD_SOCKETS_RESTART`` restart the baseline before it degrades (answers kept).
+    ``build-log.json`` lists every such event. ``--max-workers`` caps the validation
+    connections (a baseline on one CPU, or a machine that is not quiet).
+
+Several baselines (``--api URL1,URL2,...``)
+    Instances of the same baseline serving the same generation share the validation: each
+    gets the connections one baseline would get (boards still one at a time per instance),
+    so a build is that many times faster. The golden corpus is still asked of the first
+    instance alone, in file order. The guard looks at every instance and
+    ``--guard-restart`` must restart all of them (``--guard-container`` lists them).
+
 Mix rationale (``MIX_WEIGHTS``, requests per client session; read from ``apps/web/src``)
     places 5         Search is debounced 250 ms and sends each settled prefix of two or more
                      characters (``q``, ``lang``, ``limit=10``, ``near`` when a position is
@@ -71,11 +93,13 @@ import base64
 import bisect
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -262,6 +286,12 @@ PATH_SAFE = "-_.!~*'()"
 HEBREW = re.compile(r"[\u0590-\u05ff]")
 DESCRIPTION = re.compile(r"רחוב:\s*(.*?)\s*עיר:\s*(.*?)\s*רציף:")
 
+# The guard's socket bounds. The baseline's engine client keeps at most 100 connections
+# (httpx default) and a board or nearby request uses up to about twenty at once: beyond
+# RESTART the baseline is restarted before requests wait for connections (answers so far
+# are kept); beyond INVALID the answers since the last look may already have been slowed.
+GUARD_SOCKETS_RESTART = 55
+GUARD_SOCKETS_INVALID = 80
 # --- small helpers -----------------------------------------------------------------------
 
 
@@ -412,6 +442,43 @@ class Answer:
     ms: float  # Client time when the answer was first observed.
 
 
+@dataclass
+class Guard:
+    """How a build watches the baseline it validates against (see ``Baseline.run``)."""
+
+    every: int
+    restart: str | None  # Shell command that restarts the baseline API.
+    container: str | None  # Its container: the server's open sockets are counted there.
+    ready_seconds: float = 900.0
+    probe: dict | None = (
+        None  # A journey the baseline answered when the guard was armed.
+    )
+    events: list = field(default_factory=list)
+    counts: Counter = field(default_factory=Counter)
+
+
+def open_sockets(container: str) -> int | None:
+    """Open sockets of the largest process in the container (the API server)."""
+    script = (
+        'for p in /proc/[0-9]*; do [ "$p" = /proc/1 ] && continue; '
+        'echo "$(ls "$p/fd" 2>/dev/null | wc -l) '
+        '$(ls -l "$p/fd" 2>/dev/null | grep -c socket)"; done'
+    )
+    proc = subprocess.run(
+        ["docker", "exec", container, "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    rows = [
+        [int(part) for part in line.split()]
+        for line in proc.stdout.splitlines()
+        if len(line.split()) == 2
+    ]
+    return max(rows)[1] if rows else None
+
+
 class Baseline:
     """Sends requests to the baseline API over keep-alive connections, one per worker.
 
@@ -420,10 +487,16 @@ class Baseline:
     """
 
     def __init__(self, url: str, cache_path: Path | None, mode: str) -> None:
-        parts = urlsplit(url)
-        if parts.scheme != "http" or parts.hostname not in {"127.0.0.1", "localhost"}:
-            raise SystemExit("--api must be a local http origin")
-        self.url, self.host, self.port = url.rstrip("/"), parts.hostname, parts.port
+        self.endpoints: list[tuple[str, int]] = []
+        for one in url.split(","):
+            parts = urlsplit(one.strip())
+            if parts.scheme != "http" or parts.hostname not in {
+                "127.0.0.1",
+                "localhost",
+            }:
+                raise SystemExit("--api must be local http origins")
+            self.endpoints.append((parts.hostname, parts.port))
+        self.url = ",".join(one.strip().rstrip("/") for one in url.split(","))
         self.mode = mode
         self.local = threading.local()
         self.lock = threading.Lock()
@@ -433,6 +506,11 @@ class Baseline:
         self.stats = Counter()
         self.latency: dict[str, list[float]] = defaultdict(list)
         self.memory_bodies: dict[str, bytes] = {}
+        self.guard: Guard | None = None
+        self.max_workers: int | None = None
+        self.chunk: set[str] = set()  # Keys sent since the guard last looked.
+        self.chunk_errors = 0  # 5xx answers among them.
+        self.broken = False  # An exchange failed: the rest of the group is not sent.
         self.db = None
         if cache_path is not None and mode != "off":
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -450,15 +528,21 @@ class Baseline:
                     if has_body:
                         self.with_body.add(key)
 
-    def _exchange(self, request: dict) -> tuple[int, bytes, float]:
+    def _exchange(
+        self, request: dict, endpoint: int | None = None
+    ) -> tuple[int, bytes, float]:
+        """One exchange with a baseline instance: the calling thread's own, or ``endpoint``."""
         method, path, payload, headers = wire(request)
+        if endpoint is None:
+            endpoint = getattr(self.local, "endpoint", 0)
+        connections = self.local.__dict__.setdefault("connections", {})
         for attempt in range(3):
-            connection = getattr(self.local, "connection", None)
+            connection = connections.get(endpoint)
             if connection is None:
                 connection = http.client.HTTPConnection(
-                    self.host, self.port, timeout=30
+                    *self.endpoints[endpoint], timeout=30
                 )
-                self.local.connection = connection
+                connections[endpoint] = connection
             try:
                 started = time.perf_counter()
                 connection.request(method, path, body=payload, headers=headers)
@@ -467,7 +551,7 @@ class Baseline:
                 return response.status, raw, (time.perf_counter() - started) * 1000
             except (http.client.HTTPException, OSError):
                 connection.close()
-                self.local.connection = None
+                connections[endpoint] = None
                 if attempt == 2:
                     raise
         raise AssertionError("unreachable")
@@ -505,6 +589,8 @@ class Baseline:
         with self.lock:
             self.stats["sent"] += 1
             self.asked.add(key)
+            self.chunk.add(key)
+            self.chunk_errors += status >= 500
             self.answers[key] = answer
             self.latency[request["class"]].append(ms)
             if keep_body:
@@ -548,7 +634,13 @@ class Baseline:
         at = 0
         while at < len(queue):
             request = queue[at]
-            answer = self.ask(request, keep_body)
+            if self.broken:
+                raise http.client.HTTPException("the baseline stopped answering")
+            try:
+                answer = self.ask(request, keep_body)
+            except (http.client.HTTPException, OSError):
+                self.broken = True
+                raise
             done.append((request, answer))
             if answer.status == 200 and answer.cursor and request["_follow"] > 0:
                 page = dict(
@@ -560,16 +652,204 @@ class Baseline:
             at += 1
         return done
 
-    def run(self, units: list[list[dict]], workers: int, keep_body: bool = False):
-        """Every unit's (request, answer) pairs, in the units' order."""
+    def run(
+        self,
+        units: list[list[dict]],
+        workers: int,
+        keep_body: bool = False,
+        spread: bool = True,
+    ):
+        """Every unit's (request, answer) pairs, in the units' order. ``workers`` is the
+        number of connections per baseline instance; ``spread=False`` asks the first
+        instance only (a corpus that is replayed in file order on one connection)."""
         if not units:
             return []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(lambda unit: self._unit(unit, keep_body), units))
+        if self.max_workers:
+            workers = min(workers, self.max_workers)
+        instances = len(self.endpoints) if spread else 1
+        if self.guard is None:
+            results = self._batch(units, workers, keep_body, instances)
+        else:
+            results = []
+            for at in range(0, len(units), self.guard.every * instances):
+                group = units[at : at + self.guard.every * instances]
+                results.extend(self._guarded(group, workers, keep_body, instances))
         if self.db is not None:
             with self.lock:
                 self.db.commit()
         return results
+
+    def _batch(
+        self, units: list[list[dict]], workers: int, keep_body: bool, instances: int
+    ):
+        # Thread k of the batch talks to instance k modulo the instances: every instance
+        # gets ``workers`` connections and, with one worker, its requests one at a time.
+        order = itertools.count()
+
+        def bind() -> None:
+            self.local.endpoint = next(order) % instances
+
+        with ThreadPoolExecutor(
+            max_workers=workers * instances, initializer=bind
+        ) as pool:
+            return list(pool.map(lambda unit: self._unit(unit, keep_body), units))
+
+    # -- the guard --
+    def arm(self, guard: Guard, journeys: list[dict]) -> None:
+        """Find a journey the baseline answers now; it is the guard's probe from here on."""
+        for request in journeys:
+            seen = [
+                self._exchange(request, endpoint)
+                for endpoint in range(len(self.endpoints))
+            ]
+            if all(status == 200 and ms < 500 for status, _, ms in seen):
+                guard.probe = request
+                break
+        else:
+            raise SystemExit(
+                "the guard found no journey the baseline answers in 500 ms"
+            )
+        self.guard = guard
+        facts = self._look(True)
+        if not facts["answers"]:
+            raise SystemExit(f"the baseline is not healthy at the start: {facts}")
+        log(f"guard armed: every {guard.every} units, baseline now {facts}")
+
+    def _look(self, sockets: bool) -> dict:
+        """One look at every baseline instance: the probe journey, /readyz, open sockets."""
+        guard = self.guard
+        facts: dict = {"journey": [], "journeyMs": [], "readyz": []}
+        try:
+            for endpoint in range(len(self.endpoints)):
+                for attempt in range(4):
+                    status, raw, ms = self._exchange(guard.probe, endpoint)
+                    busy = status == 503 and b"SERVER_OVERLOADED" in raw
+                    if not busy:
+                        break
+                    time.sleep(1.0 + attempt)
+                facts["journey"].append(status)
+                facts["journeyMs"].append(round(ms))
+                facts["readyz"].append(
+                    self._exchange(make("readyz", "/readyz"), endpoint)[0]
+                )
+        except (http.client.HTTPException, OSError) as exc:
+            facts["error"] = type(exc).__name__
+        if sockets and guard.container:
+            counts = [open_sockets(name) for name in guard.container.split(",")]
+            facts["sockets"] = max((count or 0) for count in counts)
+        facts["answers"] = "error" not in facts and all(
+            status == 200 for status in facts["journey"] + facts["readyz"]
+        )
+        return facts
+
+    def _restart(self) -> float:
+        guard = self.guard
+        if not guard.restart:
+            raise SystemExit(
+                "the baseline failed the guard and --guard-restart is not set"
+            )
+        started = time.time()
+        subprocess.run(
+            guard.restart, shell=True, check=False, capture_output=True, timeout=900
+        )
+        while True:
+            time.sleep(2)
+            if self._look(False)["answers"]:
+                break
+            if time.time() - started > guard.ready_seconds:
+                raise SystemExit(
+                    "the baseline did not come back after the guard's restart"
+                )
+        guard.counts["restarts"] += 1
+        return round(time.time() - started, 1)
+
+    def _event(self, units, sent: set, facts: dict, failure: str | None, action: str):
+        statuses = Counter(
+            outcome(self.answers[key]) for key in sent if key in self.answers
+        )
+        event = {
+            "atUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "class": units[0][0]["class"],
+            "units": len(units),
+            "answersSinceLastLook": len(sent),
+            "theirStatuses": dict(sorted(statuses.items())),
+            "look": facts,
+            "exchangeFailure": failure,
+            "action": action,
+        }
+        self.guard.events.append(event)
+        log(f"  guard: {dumps(event)}")
+        return event
+
+    def _forget(self, keys: set) -> None:
+        with self.lock:
+            for key in keys:
+                self.answers.pop(key, None)
+                self.asked.discard(key)
+                self.with_body.discard(key)
+                self.memory_bodies.pop(key, None)
+            if self.db is not None:
+                self.db.executemany(
+                    "DELETE FROM answers WHERE key = ?", [(key,) for key in keys]
+                )
+                self.db.commit()
+
+    def _guarded(
+        self, units: list[list[dict]], workers: int, keep_body: bool, instances: int
+    ):
+        """Validate one group, look at the baseline, and do the group again if it broke."""
+        guard = self.guard
+        for _ in range(2):
+            with self.lock:
+                self.chunk, self.chunk_errors, self.broken = set(), 0, False
+            failure, results = None, None
+            try:
+                results = self._batch(units, workers, keep_body, instances)
+            except (http.client.HTTPException, OSError) as exc:
+                failure = type(exc).__name__
+            with self.lock:
+                sent, errors = self.chunk, self.chunk_errors
+                self.chunk, self.broken = set(), False
+            if failure is None and not sent:
+                return results  # All from the cache: nothing was asked of the baseline.
+            facts = self._look(failure is None and errors > 0)
+            guard.counts["looks"] += 1
+            sockets = facts.get("sockets") or 0
+            if (
+                failure is None
+                and facts["answers"]
+                and sockets <= GUARD_SOCKETS_INVALID
+            ):
+                if sockets > GUARD_SOCKETS_RESTART:
+                    event = self._event(
+                        units, sent, facts, None, "restarted before it degrades"
+                    )
+                    event["restartSeconds"] = self._restart()
+                return results
+            event = self._event(units, sent, facts, failure, "restarted, group again")
+            self._forget(sent)
+            guard.counts["answersForgotten"] += len(sent)
+            event["restartSeconds"] = self._restart()
+        if len(units) > 1:
+            half = len(units) // 2
+            return self._guarded(
+                units[:half], workers, keep_body, instances
+            ) + self._guarded(units[half:], workers, keep_body, instances)
+        # One unit, twice, each time on a freshly started baseline: it is the cause.
+        request = units[0][0]
+        answer = Answer(599, "BASELINE_FAILED", None, 0.0)
+        key = request_key(request)
+        with self.lock:
+            self.answers[key] = answer
+            self.asked.add(key)
+            if self.db is not None:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO answers VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, answer.status, answer.code, None, 0.0, None),
+                )
+                self.db.commit()
+        guard.counts["unitsFailed"] += 1
+        return [[(request, answer)]]
 
     def close(self) -> None:
         if self.db is not None:
@@ -2794,7 +3074,8 @@ def golden_places(ctx: Context, rng: random.Random) -> list[dict]:
 
 
 def _first_cursor(ctx: Context, request: dict) -> str | None:
-    return ctx.base.ask(request).cursor
+    # Through ``run`` so that the guard sees it; the page after it is not followed here.
+    return ctx.base.run([[dict(request, _follow=0)]], 1, spread=False)[0][0][1].cursor
 
 
 def golden_departures(ctx: Context, rng: random.Random) -> list[dict]:
@@ -3772,7 +4053,20 @@ def build(args) -> int:
     status = base.json(status_request)
     if status["meta"]["generationId"] != world.generation_id:
         raise SystemExit("the baseline API serves another generation than --generation")
+    for endpoint in range(1, len(base.endpoints)):
+        other = json.loads(base._exchange(status_request, endpoint)[1])["meta"]
+        if (other["generationId"], other["generatedAt"]) != (
+            status["meta"]["generationId"],
+            status["meta"]["generatedAt"],
+        ):
+            raise SystemExit("the --api instances differ in generation or pinned clock")
     ctx = Context(args.seed, world, base, args.pool_scale)
+    base.max_workers = args.max_workers
+    if args.guard_every:
+        base.arm(
+            Guard(args.guard_every, args.guard_restart, args.guard_container),
+            corpus_journeys(ctx),
+        )
     ctx.prepare()
     log("golden corpus...")
     golden, deadline, excluded = [], [], []
@@ -3780,7 +4074,7 @@ def build(args) -> int:
     golden_status: dict[str, Counter] = defaultdict(Counter)
     units = [[request] for request in golden_requests(ctx, args.golden_size)]
     # One connection, in file order: the way golden.py replays the file.
-    observed = [pair for unit in base.run(units, 1) for pair in unit]
+    observed = [pair for unit in base.run(units, 1, spread=False) for pair in unit]
     reasons = []
     for request, answer in observed:
         reason = None
@@ -4042,7 +4336,19 @@ def build(args) -> int:
             for cls, values in sorted(base.latency.items())
         },
         "conditions": "validation connections per class: "
-        + dumps({"default": DEFAULT_WORKERS, **WORKERS}),
+        + dumps({"default": DEFAULT_WORKERS, **WORKERS})
+        + (f", capped at {args.max_workers}" if args.max_workers else ""),
+        "guard": None
+        if base.guard is None
+        else {
+            "every": base.guard.every,
+            "restart": base.guard.restart,
+            "container": base.guard.container,
+            "socketsRestart": GUARD_SOCKETS_RESTART,
+            "socketsInvalid": GUARD_SOCKETS_INVALID,
+            "counts": dict(sorted(base.guard.counts.items())),
+            "events": base.guard.events,
+        },
     }
     (out / "build-log.json").write_text(
         json.dumps(build_log, indent=1) + "\n", encoding="utf-8"
@@ -4144,6 +4450,19 @@ def main() -> int:
         "--cache-dir", help="default: 'cache' beside the output directory"
     )
     make_.add_argument("--cache", choices=("use", "refresh", "off"), default="use")
+    make_.add_argument(
+        "--guard-every",
+        type=int,
+        default=0,
+        help="look at the baseline after every N validated units (0: no guard)",
+    )
+    make_.add_argument(
+        "--guard-restart", help="shell command that restarts the baseline API"
+    )
+    make_.add_argument(
+        "--guard-container", help="the baseline API's container (socket count)"
+    )
+    make_.add_argument("--max-workers", type=int, help="cap on validation connections")
     make_.set_defaults(run=build)
     same = commands.add_parser(
         "compare", help="compare two corpus directories by SHA-256"
