@@ -13,12 +13,18 @@ CPU, same limits):
 2. the API is restarted without the proxies (the measured path has no proxy in it);
 3. closed loop, one connection: the engine groups straight to the engines, then the same
    API requests through the API; latency, CPU milliseconds per request per container;
-4. with ``--ladder``: the open-loop maximum sustainable rate of each, same SLO.
+4. with ``--ladder``: the open-loop maximum sustainable rate of each, same SLO;
+5. with ``--mix session``: the same for the session mix. The engines-alone ladder replays
+   the engine groups of every class in the mix's proportions (classes and requests that
+   reach no engine drop out); ``sessionMix.ceilingSessionRps`` is that rate divided by the
+   share of session requests that reach an engine: the session rate the engines alone can
+   carry on this task shape, whatever the API costs.
 
     uv run --project services/api --locked python tools/load/perf_floor.py run \
         --stack h1 --src C:/ot/perf/base/services/api/src \
         --corpus C:/ot/perf/harness/corpus/v1 --out C:/ot/perf/harness/evidence \
-        [--classes journeys,departures,nearby,trips,places] [--count 150] [--ladder]
+        [--classes journeys,departures,nearby,trips,places] [--count 150] [--ladder] \
+        [--mix session] [--mix-only]
     python tools/load/perf_floor.py compare floor-a.json floor-b.json
 
 The stack must be up (``perf_stack.py up`` or ``perf_run.py --keep-stack``). ``run`` writes
@@ -79,6 +85,11 @@ def drive(args) -> int:
     for line in Path(args.pool).read_text(encoding="utf-8").splitlines():
         if line.strip():
             items.append(json.loads(line))
+    where = json.loads(args.where) if args.where else {}
+    items = [
+        item for item in items
+        if all((item.get("json") or {}).get(key) in allowed for key, allowed in where.items())
+    ]  # fmt: skip
     items = [
         items[(args.offset + n) % len(items)]
         for n in range(min(args.count, len(items)))
@@ -236,7 +247,19 @@ def run(args) -> int:
         "method": __doc__.split("Limits, stated in the evidence:")[1].strip(),
         "classes": {},
     }  # fmt: skip
-    classes = [name for name in args.classes.split(",") if name]
+    classes = (
+        [] if args.mix_only else [name for name in args.classes.split(",") if name]
+    )
+    captures = {
+        name: {"pool": f"pools/{name}.jsonl", "where": None} for name in classes
+    }
+    mix = perf_run.load_mix(args.mix, corpus) if args.mix else None
+    for name, value in (mix["classes"] if mix else {}).items():
+        wanted = {"pool": value["pool"], "where": value.get("where")}
+        if captures.setdefault(name, wanted) != wanted:
+            raise SystemExit(
+                f"class {name} of the mix differs from the single class {name}"
+            )
     try:
         perf_run.say("capture: API restarted behind the recording proxies")
         state = perf_stack.api_swap(
@@ -246,12 +269,13 @@ def run(args) -> int:
                  "OPENTRANSIT_PROBE=/run/opentransit/probe-proxy.json"],
         )  # fmt: skip
         evidence["captureSource"] = state["source"]
-        for name in classes:
+        for name, wanted in captures.items():
             import subprocess
 
             proc = subprocess.run(
                 ["docker", "exec", gen, python, "/work/perf_floor.py", "drive",
-                 "--pool", f"{perf_run.CORPUS_IN_GEN}/pools/{name}.jsonl",
+                 "--pool", f"{perf_run.CORPUS_IN_GEN}/{wanted['pool']}",
+                 "--where", json.dumps(wanted["where"] or {}),
                  "--count", str(args.count), "--offset", str(args.offset),
                  "--api", "127.0.0.1:8000", "--engine-pool", f"{FLOOR}/pools/{name}.jsonl",
                  "--api-pool", f"{FLOOR}/api/{name}.jsonl"],
@@ -305,21 +329,29 @@ def run(args) -> int:
         return {"first": out[0], "repeat": out[1]}
 
     def ladder(name: str, pool: str, label: str) -> dict:
+        return ladder_of({name: {"pool": pool, "weight": 1.0}}, label, runner.slo())
+
+    def ladder_of(pools: dict, label: str, slo: dict) -> dict:
         spec = {
             "mode": "ladder", "label": label, "start": args.start_rps, "growth": 2.0,
             "resolution": 0.1, "maxSteps": args.max_steps, "warmupS": 5,
-            "durationS": args.step_seconds, "seed": args.seed, "slo": runner.slo(),
+            "durationS": args.step_seconds, "seed": args.seed, "slo": slo,
             "targets": targets if label.startswith("engine") else {"api": targets["api"]},
-            "classes": {name: {"pool": pool, "weight": 1.0}}, "probes": {},
+            "classes": pools, "probes": {},
         }  # fmt: skip
         timeout = args.max_steps * (args.step_seconds + 25) + 120
         result = runner.generate(spec, timeout=timeout)
         return {key: result[key] for key in ("maxSustainableRps", "firstFailingRps",
                                              "bracketResolved", "valid", "slo")} | {
+            # A pool smaller than the requests a step sends is repeated: for a class the
+            # API caches (place searches) the full-stack rate is then that of cache hits.
+            "poolItems": {name: info["items"] for name, info in result["pools"].items()},
             "steps": [
                 {"offeredRps": step["offeredRps"], "sloFailures": step["sloFailures"],
                  "p95": step["overall"]["latencyMs"].get("p95"),
                  "statuses": step["overall"]["statuses"],
+                 "poolWraps": {name: block.get("poolWraps")
+                               for name, block in step["classes"].items()},
                  "generatorValid": step["generator"]["valid"]}
                 for step in result["steps"]
             ]
@@ -373,6 +405,51 @@ def run(args) -> int:
                 f"{entry['engineAlone']['ladder']['maxSustainableRps']:.1f} rps, full stack "
                 f"{entry['fullStack']['ladder']['maxSustainableRps']:.1f} rps"
             )
+    if mix:
+        # The session mix against the engines alone: each class's captured engine groups,
+        # weighted by the class's share of the mix times the share of its requests that
+        # reached an engine. Requests that reach no engine cost the engines nothing, so
+        # the engines-alone rate R corresponds to a session rate of R / engineShare.
+        total = sum(value["weight"] for value in mix["classes"].values())
+        engine_pools, reaching = {}, 0.0
+        for name, value in mix["classes"].items():
+            capture = evidence["classes"][name]["capture"]
+            share = capture["withEngineCalls"] / max(capture["requests"], 1)
+            reaching += value["weight"] * share
+            if capture["withEngineCalls"]:
+                engine_pools[name] = {
+                    "pool": f"{FLOOR}/pools/{name}.jsonl", "weight": value["weight"] * share
+                }  # fmt: skip
+        engine_share = reaching / total
+        alone = ladder_of(engine_pools, f"engine/mix:{mix['name']}", runner.slo())
+        session_args = argparse.Namespace(**vars(runner_args))
+        session_args.slo_groups, session_args.slo_ms = (
+            args.mix_slo_groups,
+            args.mix_slo_ms,
+        )
+        full = ladder_of(
+            perf_run.gen_classes(mix["classes"], args.offset),
+            f"full/mix:{mix['name']}",
+            perf_run.Runner(session_args, state).slo(),
+        )
+        ceiling = alone["maxSustainableRps"] / engine_share if engine_share else None
+        evidence["sessionMix"] = {
+            "mix": {key: mix[key] for key in ("name", "file", "sha256")},
+            "engineShareOfRequests": round(engine_share, 4),
+            "engineAlone": alone, "fullStack": full,
+            "ceilingSessionRps": None if ceiling is None else round(ceiling, 2),
+            "fullStackShareOfCeiling": ratio(full["maxSustainableRps"], ceiling),
+            "definition": "ceilingSessionRps = engines-alone maximum rate of the mix's "
+            "engine calls / share of session requests that reach an engine: the session "
+            "rate at which the engines alone are at their limit on this task shape. No API "
+            "change that sends the engines the same calls can exceed it; one that sends "
+            "fewer or cheaper calls can.",
+        }  # fmt: skip
+        perf_run.say(
+            f"  session mix {mix['name']}: {engine_share:.1%} of requests reach an engine; "
+            f"engines alone {alone['maxSustainableRps']:.1f} rps of those = ceiling "
+            f"{ceiling:.1f} session rps; full stack {full['maxSustainableRps']:.1f} rps"
+        )
     evidence["calibration"].append(perf_stack.calibrate(state["config"]["cpuset"]))
     evidence["finishedUtc"] = perf_run.utc()
     with open(path, "x", encoding="utf-8", newline="\n") as sink:
@@ -449,6 +526,13 @@ def main() -> int:
     one.add_argument("--offset", type=int, default=0)
     one.add_argument("--seed", type=int, default=20261221)
     one.add_argument("--ladder", action="store_true")
+    one.add_argument("--mix", help="also the session mix (e.g. session): engines-alone "
+                     "ceiling and full-stack ladder")  # fmt: skip
+    one.add_argument("--mix-only", action="store_true", help="skip the per-class part")
+    one.add_argument(
+        "--mix-slo-groups", default="engine=journeys*+nearby+departures+hubs,light=*"
+    )
+    one.add_argument("--mix-slo-ms", default="engine=400,light=100")
     one.add_argument("--start-rps", type=float, default=4)
     one.add_argument("--step-seconds", type=float, default=20)
     one.add_argument("--max-steps", type=int, default=10)
@@ -465,6 +549,7 @@ def main() -> int:
     two.set_defaults(fn=compare)
     inner = sub.add_parser("drive", help="(inside the generator container)")
     inner.add_argument("--pool", required=True)
+    inner.add_argument("--where", default="")
     inner.add_argument("--count", type=int, required=True)
     inner.add_argument("--offset", type=int, default=0)
     inner.add_argument("--api", required=True)

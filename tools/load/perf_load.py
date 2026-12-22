@@ -49,6 +49,12 @@ Spec (all modes)
                  connection from the coordinating process.
     raw          path of a JSON-lines file for per-request records (joined later with the
                  API's own ``duration_ms`` log lines by ``X-Request-ID``).
+    recoveryWatch  {"request": {item}, "limitS": 120, "intervalS": 1, "timeoutS": 3,
+                 "holdS": 0}: from the moment an open phase's schedule ends, that request
+                 once per interval until it is answered 200 (``recovery.recoveredAfterS``,
+                 or ``recovered: false`` after ``limitS``). A ladder stops (``stoppedBy``)
+                 when the target does not come back after a step; ``resume``
+                 ({"low": rps, "high": rps}) continues one between two known rates.
 
 Validity. The generator records its own scheduling lag (actual dispatch minus scheduled time)
 and CPU use; a phase whose p95 lag exceeds ``lagP95LimitMs`` (3), or whose worker used more
@@ -793,8 +799,9 @@ class Cgroups:
         return out
 
 
-async def http_probe(host, port, path, timeout, stream=None):
-    """One GET; returns (status or error name, milliseconds, reusable stream or None)."""
+async def http_probe(host, port, path, timeout, stream=None, request=None):
+    """One GET (or the given request bytes); returns (status or error name, milliseconds,
+    reusable stream or None)."""
     started = now()
     writer = None
     try:
@@ -803,7 +810,8 @@ async def http_probe(host, port, path, timeout, stream=None):
                 stream = await asyncio.open_connection(host, port)
             reader, writer = stream
             writer.write(
-                f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\n"
+                request
+                or f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\n"
                 "User-Agent: ot-perf-probe\r\n\r\n".encode()
             )
             head = await reader.readuntil(b"\r\n\r\n")
@@ -1174,6 +1182,11 @@ class Session:
         before = self.cgroups.snapshot() if self.cgroups.enabled else None
         await asyncio.sleep(max(0.0, t0 + warmup + duration - now()))
         after = self.cgroups.snapshot() if self.cgroups.enabled else None
+        watch = (
+            loop.create_task(self._watch(spec["recoveryWatch"], t0 + warmup + duration))
+            if spec.get("recoveryWatch")
+            else None
+        )
         records, stats = await collect
         if sampler is not None:
             sampler.cancel()
@@ -1224,8 +1237,49 @@ class Session:
                     (value for value in seen if value is not None), default=None
                 )  # highest sample in this window (sampled, so a lower bound)
         result["probes"] = self.probes.summary(t0 + warmup, t0 + warmup + duration, t0)
+        if watch is not None:
+            result["recovery"] = await watch
         self._write_raw(label, records, warmup)
         return result
+
+    async def _watch(self, config: dict, stopped: float) -> dict:
+        """Recovery after load: from the moment the schedule ends, one request per interval
+        (on a new connection each) until it is answered 200; ``recoveredAfterS`` is the time
+        from the end of the schedule to that answer. The requests still queued in the server
+        are not cancelled, so this is recovery as a client arriving then would see it."""
+        target = self.spec["targets"][config.get("target", self.targets[0])]
+        host, port = target["host"], target["port"]
+        request = encode_request(config["request"], f"{host}:{port}", {})
+        interval, timeout = config.get("intervalS", 1.0), config.get("timeoutS", 3.0)
+        limit, hold = config.get("limitS", 120.0), config.get("holdS", 0.0)
+        samples, first_ok, tick = [], None, stopped
+        while True:
+            await asyncio.sleep(max(0.0, tick - now()))
+            sent = now()
+            status, ms, stream = await http_probe(
+                host, port, "", timeout, request=request
+            )
+            if stream is not None:
+                stream[1].close()
+            samples.append([round(sent - stopped, 2), status, round(ms, 1)])
+            if status == 200 and first_ok is None:
+                first_ok = now() - stopped
+            elapsed = now() - stopped
+            if first_ok is not None and elapsed >= first_ok + hold:
+                break
+            if first_ok is None and elapsed >= limit:
+                break
+            tick = max(tick + interval, now())
+        after = [row for row in samples if first_ok is not None and row[0] > first_ok]
+        return {
+            "request": config.get("name", config["request"].get("path")),
+            "recovered": first_ok is not None,
+            "recoveredAfterS": None if first_ok is None else round(first_ok, 2),
+            "limitS": limit, "holdS": hold, "attempts": len(samples),
+            "statuses": _count(str(row[1]) for row in samples),
+            "failuresAfterRecovery": sum(1 for row in after if row[1] != 200),
+            "samples": samples[:300],  # [seconds after the load stopped, status, ms]
+        }  # fmt: skip
 
     def _timeline(self, t0: float) -> list:
         rows = []
@@ -1352,12 +1406,25 @@ class Session:
         resolution = float(spec.get("resolution", 0.1))
         ceiling = float(spec.get("maxRps", 5000))
         settle = float(spec.get("settleS", 2))
-        low, high, steps = 0.0, None, []
-        for index in range(int(spec.get("maxSteps", 14))):
+        low, high, steps, stopped_by = 0.0, None, [], None
+        resume = spec.get("resume")
+        if (
+            resume
+        ):  # continue an interrupted ladder between its last passing and failing rate
+            low, high = float(resume["low"]), float(resume["high"])
+            rate = math.sqrt(low * high) if low > 0 else high / 2
+        resolved = resume and low > 0 and high / low <= 1 + resolution
+        for index in range(0 if resolved else int(spec.get("maxSteps", 14))):
             result = await self.open_phase(
                 rate, label=f"{spec.get('label', 'ladder')}#{index}"
             )
             failures = self.slo_failures(result)
+            recovery = result.get("recovery")
+            if recovery and not recovery["recovered"]:
+                failures.append(
+                    f"the target did not answer the watch request within "
+                    f"{recovery['limitS']} s after the step"
+                )
             result["sloFailures"] = failures
             result.get("resources", {}).pop("timeline", None)
             steps.append(result)
@@ -1367,6 +1434,11 @@ class Session:
                 high = rate
             else:
                 low = rate
+            if recovery and not recovery["recovered"]:
+                # The target answers nothing any more (not merely slow): later steps would
+                # measure a dead server. Stop; the caller decides (restart and resume).
+                stopped_by = f"{failures[-1]} at {rate:.3f} rps"
+                break
             if high is None:
                 if rate >= ceiling:
                     break
@@ -1388,7 +1460,7 @@ class Session:
         )
         return {
             "mode": "ladder", "label": spec.get("label", "ladder"), "slo": spec.get("slo"),
-            "maxSustainableRps": low, "firstFailingRps": high,
+            "maxSustainableRps": low, "firstFailingRps": high, "stoppedBy": stopped_by,
             "bracketResolved": high is not None and low > 0 and high / low <= 1 + resolution,
             # Valid when the bracket is: the first failing step failed the SLO with a
             # generator that kept its schedule (an invalid step above it does not matter).

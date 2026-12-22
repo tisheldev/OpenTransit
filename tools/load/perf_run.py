@@ -32,7 +32,22 @@ Phases (``--phases``, comma list; default all but ``engine``)
               under the SLO (``--slo-quantile``, ``--slo-ms``, ``--max-error-rate``).
     classes   The same ladder for single classes (``--ladder-classes``).
     soak      Fixed rate at 50% and 80% of the first mix's maximum for ``--soak-seconds``.
-    overload  150% of that maximum, then 50% again: how it fails and whether it recovers.
+    overload  150% of that maximum: how it fails; from the end of its schedule one journey
+              a second until one is answered (``recovery``: seconds, or never within
+              ``--overload-recover-seconds``); then 50% again.
+    hub block The stop-screen board at the busiest stops (``corpus.py hubs``; the ordinary
+              pools hold only requests the baseline answers in time, which removes most
+              hubs) as class ``hubs``: service table with the share answered 200 and, in
+              the first repetition, a ladder. Last in each repetition, on a freshly
+              started API, so that neither colours the other phases.
+Liveness. After every phase one journey, ``/readyz`` and a direct engine request are sent
+from the host, and the API's open descriptors are counted. Engine routes failing while the
+engine answers directly means the API has wedged itself: recorded (phase, seconds and
+logged requests since its start, descriptors, the API's log saved beside the evidence),
+once per source left idle ``--wedge-idle-seconds`` to see whether it recovers by itself,
+then restarted (recorded). A ladder waits after each step until a journey is answered again
+(``--recover-seconds``); if none is, the step fails, the API is checked and restarted, and
+the ladder continues between its last passing and that failing rate (``interruptions``).
 During every open-loop step the generator also plays the load balancer (``/readyz`` every
 10 s, 2 s timeout, out of service after two failures in a row) and probes ``/healthz`` each
 second.
@@ -55,7 +70,10 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 import perf_stack
@@ -69,7 +87,11 @@ API_LINE = re.compile(
 )
 CORPUS_IN_GEN = "/work/corpus"
 ALL_PHASES = ("golden", "service", "ladder", "classes", "soak", "overload")
-DEFAULT_LADDER_CLASSES = "journeys,places,departures,nearby,trips,stops_bbox,stop"
+DEFAULT_LADDER_CLASSES = "journeys,places,departures,nearby,trips,stops_bbox,stop,hubs"
+HUBS_POOL = "pools-hubs/hubs.jsonl"  # corpus.py hubs: the board at the busiest stops
+ENGINE_ROUTES = ("journeys", "departures", "nearby", "trips")
+DIRECT_PLAN = "/api/v6/plan?fromPlace=32.0836,34.7981&toPlace=32.0838,34.8044&time="
+IDLE_MEASURED: set[str] = set()  # sources whose idle self-recovery was already timed
 
 
 def utc() -> str:
@@ -135,13 +157,200 @@ def parse_bounds(text: str) -> dict:
     return out
 
 
+def http_status(url: str, body: bytes | None = None, timeout: float = 5.0) -> dict:
+    """One request from the host through the published port: status (or error name), ms."""
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    request = urllib.request.Request(url, data=body, headers=headers)
+    started = time.time()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            response.read()
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+    except (OSError, ValueError) as exc:
+        status = type(exc).__name__
+    return {"status": status, "ms": round((time.time() - started) * 1000, 1)}
+
+
+def first_item(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            if line.strip():
+                return json.loads(line)
+    return None
+
+
+def log_time(stamp: str) -> float:
+    """Seconds of a ``docker logs -t`` timestamp (nanoseconds cut to microseconds)."""
+    return datetime.fromisoformat(stamp[:26].rstrip("Z") + "+00:00").timestamp()
+
+
 # --------------------------------------------------------------------------- phases
 
 
 class Runner:
-    def __init__(self, args, state: dict):
+    def __init__(
+        self, args, state: dict, src: str | None = None, record: dict | None = None,
+        log_stem: Path | None = None,
+    ):  # fmt: skip
         self.args, self.state, self.stack = args, state, args.stack
         self.corpus = Path(args.corpus)
+        # ``record``: the repetition's evidence (health checks and restarts are appended);
+        # ``log_stem``: where a wedged API's log is saved before its container is replaced.
+        self.src, self.record, self.log_stem = (
+            src,
+            record if record is not None else {},
+            log_stem,
+        )
+        self.api_started = time.time()
+        self.watch_item = first_item(self.corpus / "pools/journeys.jsonl")
+
+    # -- liveness of the API between phases ------------------------------------------------
+
+    def watch(self, limit: float, hold: float = 0.0) -> dict | None:
+        """The generator's recovery watch: one journey a second after the load stops."""
+        if self.watch_item is None:
+            return None
+        return {"name": "journeys", "request": self.watch_item, "limitS": limit, "holdS": hold,
+                "intervalS": 1.0, "timeoutS": 3.0}  # fmt: skip
+
+    def probe(self) -> dict:
+        urls, item = self.state["hostUrls"], self.watch_item
+        clock = self.state["config"]["now"].replace("+", "%2B")
+        return {
+            "journeys": http_status(
+                urls["api"] + item["path"], json.dumps(item["json"]).encode("utf-8")
+            ),
+            "readyz": http_status(urls["api"] + "/readyz", timeout=3.0),
+            "engineDirect": http_status(urls["motis"] + DIRECT_PLAN + clock),
+        }
+
+    def open_fds(self) -> dict | None:
+        """Open descriptors and sockets of the API server process (largest in the container)."""
+        script = (
+            'for p in /proc/[0-9]*; do [ "$p" = /proc/1 ] && continue; '
+            'echo "$(ls "$p/fd" 2>/dev/null | wc -l) '
+            '$(ls -l "$p/fd" 2>/dev/null | grep -c socket)"; done'
+        )
+        proc = docker(
+            "exec", self.state["names"]["api"], "sh", "-c", script, check=False
+        )
+        rows = [
+            [int(part) for part in line.split()]
+            for line in proc.stdout.splitlines()
+            if len(line.split()) == 2
+        ]
+        if not rows:
+            return None
+        fds, sockets = max(rows)
+        return {"fds": fds, "sockets": sockets}
+
+    def log_facts(self, phase: str) -> dict:
+        """What the API logged since it started; the log itself is saved beside the evidence."""
+        proc = subprocess.run(
+            ["docker", "logs", "-t", self.state["names"]["api"]], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", env=ENV, check=False,
+        )  # fmt: skip
+        lines = sorted(
+            line
+            for line in (proc.stdout + proc.stderr).splitlines()
+            if line[:4].isdigit()
+        )
+        out: dict = {"requestsLogged": 0, "statuses": {}}
+        if self.log_stem is not None:
+            safe = re.sub(r"[^A-Za-z0-9]+", "-", phase).strip("-")[:60]
+            path = Path(f"{self.log_stem}-rep{self.record.get('rep', 0)}-{safe}.log")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            out["logFile"] = str(path)
+        statuses: Counter = Counter()
+        first = last_ok = None
+        for line in lines:
+            match = API_LINE.search(line)
+            if not match:
+                continue
+            out["requestsLogged"] += 1
+            statuses[match[3]] += 1
+            first = first or line.split(" ", 1)[0]
+            if match[3] == "200" and any(part in match[2] for part in ENGINE_ROUTES):
+                last_ok = line.split(" ", 1)[0]
+                out["requestsLoggedUntilLastEngineRoute200"] = out["requestsLogged"]
+        out["statuses"] = dict(statuses)
+        out["firstRequestAt"], out["lastEngineRoute200At"] = first, last_ok
+        if first and last_ok:
+            out["secondsFromFirstRequestToLastEngineRoute200"] = round(
+                log_time(last_ok) - log_time(first), 1
+            )
+        return out
+
+    def restart(self, reason: str) -> dict:
+        """Replace the API container with a fresh process of the same source; recorded."""
+        say(f"  restarting the API: {reason}")
+        entry = {"atUtc": utc(), "reason": reason, "openFdsBefore": self.open_fds()}
+        self.state = perf_stack.api_swap(self.stack, self.src, verify=False)
+        self.api_started = time.time()
+        entry["apiReadyS"] = self.state["restart"].get("apiReadyS")
+        self.record.setdefault("restarts", []).append(entry)
+        return entry
+
+    def health(self, phase: str) -> dict:
+        """After a phase: do the engine routes still answer? A wedged API (they fail while
+        the engine answers directly) is recorded with its facts and restarted, so that no
+        later phase silently measures a dead process."""
+        if self.watch_item is None or self.src is None:
+            return {}
+        time.sleep(2)
+        entry = {
+            "phase": phase, "atUtc": utc(),
+            "secondsSinceApiStart": round(time.time() - self.api_started, 1),
+            "openFds": self.open_fds(),
+        }  # fmt: skip
+
+        def fine(probe):
+            return (
+                probe["journeys"]["status"] == 200 and probe["readyz"]["status"] == 200
+            )
+
+        probe, attempts = self.probe(), 1
+        while not fine(probe) and attempts < 4:
+            time.sleep(3)
+            probe, attempts = self.probe(), attempts + 1
+        entry["probe"], entry["attempts"] = probe, attempts
+        self.record.setdefault("health", []).append(entry)
+        if fine(probe):
+            return entry
+        engine_ok = probe["engineDirect"]["status"] == 200
+        entry["wedged"], entry["engineUnavailable"] = engine_ok, not engine_ok
+        entry["apiLog"] = self.log_facts(phase)
+        say(
+            f"  !!! after {phase}: journeys {probe['journeys']}, readyz {probe['readyz']}, "
+            f"engine direct {probe['engineDirect']}, open fds {entry['openFds']}: "
+            + ("the API is WEDGED" if engine_ok else "the ENGINE does not answer")
+        )
+        label = self.src or ""
+        if self.args.wedge_idle_seconds > 0 and label not in IDLE_MEASURED:
+            # Once per source: does it come back by itself when left alone?
+            IDLE_MEASURED.add(label)
+            started, back = time.time(), None
+            while time.time() - started < self.args.wedge_idle_seconds:
+                time.sleep(5)
+                probe = self.probe()
+                if fine(probe):
+                    back = round(time.time() - started, 1)
+                    break
+            entry["idle"] = {
+                "waitedS": round(time.time() - started, 1), "recoveredAfterS": back,
+                "openFdsAfter": self.open_fds(), "probeAfter": probe,
+            }  # fmt: skip
+            say(f"  left idle: {entry['idle']}")
+        if not fine(probe):
+            entry["restart"] = self.restart(
+                f"{'wedged' if engine_ok else 'engine routes failing'} after {phase}"
+            )
+            entry["probeAfterRestart"] = self.probe()
+        return entry
 
     def base_spec(self) -> dict:
         state = self.state
@@ -221,7 +430,7 @@ class Runner:
         for name, value in classes.items():
             spec = {
                 "mode": "closed", "label": f"prewarm/{name}", "users": 1, "passes": 1,
-                "count": self.args.service_count, "classes": gen_classes({name: value}),
+                "count": self.service_count(value), "classes": gen_classes({name: value}),
                 "seed": self.args.seed, "probes": {},
             }  # fmt: skip
             self.generate(
@@ -229,13 +438,25 @@ class Runner:
             )
         return round(time.time() - started, 1)
 
+    def service_count(self, value: dict) -> int:
+        """``--service-count``, but never more than the pool holds (a request repeated
+        inside the unique pass is not unique); pools of a few fixed requests (status,
+        health) are simply repeated."""
+        with open(self.corpus / value["pool"], encoding="utf-8") as source:
+            size = sum(1 for line in source if line.strip())
+        return (
+            min(self.args.service_count, size)
+            if size >= 10
+            else self.args.service_count
+        )
+
     def service(self, classes: dict) -> dict:
         """Each class alone, one connection: every request once (``unique``: new to this API
         process, as real traffic mostly is), then the same requests again (``repeat``: what
         the API's own caches make of an exact repetition)."""
         out = {}
         for name, value in classes.items():
-            count = self.args.service_count
+            count = self.service_count(value)
             spec = {
                 "mode": "closed", "label": f"service/{name}", "users": 1, "passes": 2,
                 "count": count, "classes": gen_classes({name: value}), "seed": self.args.seed,
@@ -264,12 +485,19 @@ class Runner:
                 "server": result["server"]["classes"].get(name),
             }
             unique, again = rows
+            for row in rows:
+                row["okShare"] = round(
+                    row["statuses"].get("200", 0) / max(row["requests"], 1), 4
+                )
+            if unique["okShare"] < 1 or again["okShare"] < 1:
+                out[name]["healthAfter"] = self.health(f"service/{name}")
             say(
                 f"  service {name}: unique p50 {unique['clientMs'].get('p50')} ms, p95 "
                 f"{unique['clientMs'].get('p95')} ms, CPU ms/request "
                 f"{unique['cpuMsPerRequest']}, {unique['statuses']}; repeat p50 "
                 f"{again['clientMs'].get('p50')} ms, CPU {again['cpuMsPerRequest'].get('task')}"
             )
+        self.health("service")
         return out
 
     def slo(self) -> dict:
@@ -299,11 +527,52 @@ class Runner:
             "resolution": args.resolution, "maxSteps": args.max_steps, "warmupS": args.warmup,
             "durationS": args.step_seconds, "seed": args.seed + rep, "slo": self.slo(),
             "classes": gen_classes(classes, args.service_count, (rep - 1) / max(args.reps, 1)),
+            "recoveryWatch": self.watch(args.recover_seconds),
         }  # fmt: skip
         timeout = (
-            args.max_steps * (args.warmup + args.step_seconds + args.timeout + 10) + 120
+            args.max_steps
+            * (
+                args.warmup
+                + args.step_seconds
+                + args.timeout
+                + args.recover_seconds
+                + 10
+            )
+            + 120
         )
         result = self.generate(spec, timeout=timeout)
+        interruptions: list = []
+        while result.get("stoppedBy") and len(interruptions) < 3:
+            # The API stopped answering after a step. Check it (a wedged one is restarted
+            # there) and continue the search between the last passing and that failing rate.
+            say(f"  ladder {label} interrupted: {result['stoppedBy']}")
+            check = self.health(f"{label} at {result['firstFailingRps']:.2f} rps")
+            interruptions.append(
+                {"stoppedBy": result["stoppedBy"], "afterSteps": len(result["steps"]),
+                 "low": result["maxSustainableRps"], "high": result["firstFailingRps"],
+                 "wedged": check.get("wedged"), "restarted": "restart" in check}
+            )  # fmt: skip
+            spec["cgroups"] = self.state["cgroups"]  # a restarted API has a new cgroup
+            more = self.generate(
+                spec
+                | {
+                    "resume": {"low": result["maxSustainableRps"],
+                               "high": result["firstFailingRps"]},
+                    "maxSteps": max(1, args.max_steps - len(result["steps"])),
+                },
+                timeout=timeout,
+            )  # fmt: skip
+            if more["maxSustainableRps"] == result["maxSustainableRps"]:
+                more["atMax"] = result["atMax"]
+            if not more["steps"]:
+                more["valid"] = result["valid"]
+            more["steps"] = result["steps"] + more["steps"]
+            more["generatorInvalidSteps"] = (
+                result["generatorInvalidSteps"] + more["generatorInvalidSteps"]
+            )
+            result = more
+        result["interruptions"] = interruptions
+        self.health(label)
         ok_rates = [
             step["offeredRps"] for step in result["steps"]
             if not step["probes"].get("readyz", {}).get("wouldBeTakenOutOfService")
@@ -346,7 +615,13 @@ class Runner:
             f"{overall['latencyMs'].get('p99')} ms, statuses {overall['statuses']}, readyz "
             f"failures {result['probes'].get('readyz', {}).get('failures')}, healthz max "
             f"{result['probes'].get('healthz', {}).get('ms', {}).get('max')} ms"
+            + (
+                f", recovery {recovery_text(result['recovery'])}"
+                if "recovery" in result
+                else ""
+            )
         )
+        result["healthAfter"] = self.health(label)
         return result
 
     def golden(self, label: str, out: Path, stamp: str) -> dict:
@@ -367,7 +642,16 @@ class Runner:
         if output.is_file():
             result["recordingSha256"] = sha256_file(output)
         say(f"  golden: {result['stdout'] or result['stderr']}")
+        self.health("golden")
         return result
+
+
+def recovery_text(recovery: dict | None) -> str | None:
+    if not recovery:
+        return None
+    if recovery["recovered"]:
+        return f"{recovery['recoveredAfterS']} s"
+    return f"never within {recovery['limitS']:.0f} s"
 
 
 def quantiles(values: list[float]) -> dict:
@@ -465,6 +749,10 @@ def summarize(evidence: dict) -> dict:
             bucket = service.setdefault(name, {})
             unique, again = result["passes"][0], result["passes"][1]
             for label, row in (("unique", unique), ("repeat", again)):
+                if row.get("okShare", 1) < 1 or name == "hubs":
+                    bucket.setdefault(f"{label} answered 200 share", []).append(
+                        row.get("okShare")
+                    )
                 for q in ("p50", "p95"):
                     bucket.setdefault(f"{label} {q} ms", []).append(
                         row["clientMs"].get(q)
@@ -484,6 +772,58 @@ def summarize(evidence: dict) -> dict:
                 out["fixedRate"][f"rep{rep['rep']} {kind} {name}"] = fixed_summary(
                     result
                 )
+    # Recovery: seconds from the end of the overload schedule to the first journey answered.
+    recoveries = [
+        (rep["rep"], rep["phases"]["overload"]["150%"].get("recovery"))
+        for rep in reps
+        if "150%" in rep["phases"].get("overload", {})
+    ]
+    out["recoveryAfterOverload"] = {
+        "byRepetition": {f"rep{number}": recovery_text(item) for number, item in recoveries},
+        "seconds": spread(
+            [item["recoveredAfterS"] if item and item["recovered"] else None
+             for _, item in recoveries]
+        ),
+        "never": sum(1 for _, item in recoveries if item and not item["recovered"]),
+        "definition": "end of the 150% schedule to the first journey request answered 200 "
+        "(one attempt a second, 3 s timeout each; queued requests are not cancelled)",
+    }  # fmt: skip
+    checks = [(rep["rep"], item) for rep in reps for item in rep.get("health", [])]
+    out["health"] = {
+        "checks": len(checks),
+        "wedges": [
+            {
+                "rep": number, "phase": item["phase"],
+                "secondsSinceApiStart": item["secondsSinceApiStart"],
+                "openFds": item["openFds"], "probe": item["probe"],
+                "requestsLogged": item.get("apiLog", {}).get("requestsLogged"),
+                "requestsLoggedUntilLastEngineRoute200": item.get("apiLog", {}).get(
+                    "requestsLoggedUntilLastEngineRoute200"
+                ),
+                "idle": item.get("idle"), "restarted": "restart" in item,
+                "logFile": item.get("apiLog", {}).get("logFile"),
+            }
+            for number, item in checks if item.get("wedged")
+        ],
+        "engineUnavailable": [
+            {"rep": number, "phase": item["phase"], "probe": item["probe"]}
+            for number, item in checks if item.get("engineUnavailable")
+        ],
+        "restarts": [
+            {"rep": rep["rep"]} | item for rep in reps for item in rep.get("restarts", [])
+        ],
+        "openFdsMax": max(
+            ((item.get("openFds") or {}).get("fds", 0) for _, item in checks), default=None
+        ),
+        "openFdsByPhase": {
+            f"rep{rep['rep']}": [
+                [item["phase"], (item.get("openFds") or {}).get("fds"),
+                 (item.get("openFds") or {}).get("sockets")]
+                for item in rep.get("health", [])
+            ]
+            for rep in reps
+        },
+    }  # fmt: skip
     out["apiReadySeconds"] = spread([rep["restart"].get("apiReadyS") for rep in reps])
     out["calibration"] = {
         "pythonLoopMsMin": spread(
@@ -520,6 +860,8 @@ def fixed_summary(result: dict) -> dict:
     )  # fmt: skip
     readyz = probes.get("readyz", {})
     return {
+        "recovery": recovery_text(result.get("recovery")),
+        "wedgedAfter": bool((result.get("healthAfter") or {}).get("wedged")),
         "offeredRps": result["offeredRps"],
         "achievedRps": overall["achievedRps"],
         "statuses": overall["statuses"],
@@ -643,13 +985,22 @@ def main() -> int:
     parser.add_argument("--warmup", type=float, default=5)
     parser.add_argument("--soak-seconds", type=float, default=180)
     parser.add_argument("--overload-seconds", type=float, default=60)
+    parser.add_argument("--recover-seconds", type=float, default=30,
+                        help="ladder: wait this long for a journey to be answered again "
+                        "after a step before calling the API stuck")  # fmt: skip
+    parser.add_argument("--overload-recover-seconds", type=float, default=120)
+    parser.add_argument("--wedge-idle-seconds", type=float, default=60,
+                        help="once per source: leave a wedged API alone this long to see "
+                        "whether it recovers by itself, before restarting it (0: no)")  # fmt: skip
+    parser.add_argument("--hubs", action=argparse.BooleanOptionalAction, default=True,
+                        help=f"the busiest-stop boards ({HUBS_POOL}) as class 'hubs'")  # fmt: skip
     parser.add_argument("--start-rps", type=float, default=8)
     parser.add_argument("--resolution", type=float, default=0.1)
     parser.add_argument("--max-steps", type=int, default=14)
     parser.add_argument(
         "--slo-quantile", default="p95", choices=["p50", "p90", "p95", "p99"]
     )
-    parser.add_argument("--slo-groups", default="engine=journeys*+nearby+departures,light=*",
+    parser.add_argument("--slo-groups", default="engine=journeys*+nearby+departures+hubs,light=*",
                         help="group=class pattern+pattern,...; a class joins its first match")  # fmt: skip
     parser.add_argument("--slo-ms", default="engine=400,light=100",
                         help="group pattern = client milliseconds bound, first match wins")  # fmt: skip
@@ -685,6 +1036,14 @@ def main() -> int:
     ]
     for name in all_classes:
         single[name] = {"pool": all_classes[name], "weight": 1.0}
+    # The boards at the busiest stops: a class of its own, run last in each repetition on a
+    # freshly started API (the baseline times out on most of them, which must not colour
+    # the other phases, and what the other phases left behind must not colour this one).
+    hubs = None
+    if args.hubs and (corpus / HUBS_POOL).is_file():
+        hubs = {"hubs": {"pool": HUBS_POOL, "weight": 1.0}}
+    elif args.hubs:
+        say(f"no {HUBS_POOL} in the corpus (corpus.py hubs): the hubs class is skipped")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     sides = [{"label": args.label, "src": args.src}]
     if args.src_b:
@@ -740,7 +1099,7 @@ def main() -> int:
 
     if "service" in phases:
         say("pre-warm: the service requests once through the running API (discarded)")
-        seconds = Runner(args, state).prewarm(single)
+        seconds = Runner(args, state).prewarm(single | (hubs or {}))
         for side in sides:
             side["evidence"]["prewarmSeconds"] = seconds
 
@@ -752,9 +1111,7 @@ def main() -> int:
             state = perf_stack.api_swap(
                 args.stack, side["src"], verify=args.startup_sequence and rep == 1
             )
-            runner = Runner(args, state)
             evidence = side["evidence"]
-            evidence["slo"] = runner.slo()
             record = {
                 "rep": rep, "startedUtc": utc(), "source": state["source"],
                 "restart": state["restart"], "importCost": state["importCost"],
@@ -768,6 +1125,14 @@ def main() -> int:
             }  # fmt: skip
             evidence["reps"].append(record)
             done = record["phases"]
+            runner = Runner(
+                args,
+                state,
+                side["src"],
+                record,
+                out / f"{side['label']}-{stamp}-apilog",
+            )
+            evidence["slo"] = runner.slo()
 
             def checkpoint(side=side, evidence=evidence):
                 evidence["summary"] = summarize(evidence)
@@ -790,6 +1155,8 @@ def main() -> int:
             if "classes" in phases and once:
                 done["classes"] = {}
                 for name in [item for item in args.ladder_classes.split(",") if item]:
+                    if name == "hubs":
+                        continue  # in the hub block below
                     start = 2 if name.startswith("journeys") else 10
                     done["classes"][name] = runner.ladder(
                         f"class/{name}", {name: single[name]}, start, 2.0, rep
@@ -816,18 +1183,43 @@ def main() -> int:
                     }
                     checkpoint()
                 if "overload" in phases:
+                    # Overload is last of the ordinary phases: it is the one most likely to
+                    # leave the API damaged. Its end starts the recovery watch; the health
+                    # check after it restarts a wedged API before the 50% run.
                     done["overload"] = {
                         "150%": runner.fixed(
                             "overload/150%", classes, peak * 1.5, args.overload_seconds, rep,
                             sliceS=10,
-                        ),
-                        "recovery50%": runner.fixed(
-                            "overload/recovery", classes, peak * 0.5, 30, rep, warmupS=0, sliceS=5
-                        ),
+                            recoveryWatch=runner.watch(args.overload_recover_seconds, 5.0),
+                        )
                     }  # fmt: skip
                     checkpoint()
+                    done["overload"]["recovery50%"] = runner.fixed(
+                        "overload/recovery",
+                        classes,
+                        peak * 0.5,
+                        30,
+                        rep,
+                        warmupS=0,
+                        sliceS=5,
+                    )
+                    checkpoint()
+            if hubs and ("service" in phases or ("classes" in phases and once)):
+                runner.restart("a fresh API process for the hub block")
+                if "service" in phases:
+                    done.setdefault("service", {}).update(runner.service(hubs))
+                    checkpoint()
+                if (
+                    "classes" in phases
+                    and once
+                    and "hubs" in args.ladder_classes.split(",")
+                ):
+                    done.setdefault("classes", {})["hubs"] = runner.ladder(
+                        "class/hubs", hubs, 1, 2.0, rep
+                    )
+                    checkpoint()
             record["calibration"].append(
-                perf_stack.calibrate(state["config"]["cpuset"], args.image)
+                perf_stack.calibrate(runner.state["config"]["cpuset"], args.image)
             )
             record["finishedUtc"] = utc()
             checkpoint()

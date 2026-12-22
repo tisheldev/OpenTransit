@@ -69,7 +69,12 @@ def rows_of(summary: dict) -> dict[str, tuple[dict, str]]:
             rows[f"CPU ms/request at max | {name} | {group}"] = (value, "lower")
     for name, bucket in summary.get("service", {}).items():
         for key, value in bucket.items():
-            rows[f"service {name} | {key}"] = (value, "lower")
+            better = "higher" if "share" in key else "lower"
+            rows[f"service {name} | {key}"] = (value, better)
+    rows["recovery after overload, seconds"] = (
+        summary.get("recoveryAfterOverload", {}).get("seconds", {}),
+        "lower",
+    )
     rows["API ready seconds (warm engines)"] = (
         summary.get("apiReadySeconds", {}),
         "lower",
