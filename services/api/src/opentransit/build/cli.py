@@ -154,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
         help="later same-hash paired check that renews freshness (default: inline record in "
         "OPENTRANSIT_SOURCE_CHECK_RECORD, if set)",
     )
+    probe.add_argument(
+        "--engine-wait-seconds",
+        type=float,
+        default=0,
+        help="verify artifacts first, then wait up to this long for the engine to listen",
+    )
     prune = commands.add_parser("prune", help="List retention candidates; never delete")
     prune.add_argument("--generations-root", type=Path, required=True)
     prune.add_argument("--active", required=True)
@@ -303,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
                     source_check_record=None
                     if args.source_check
                     else os.environ.get(SOURCE_CHECK_RECORD_ENV) or None,
+                    engine_wait_seconds=args.engine_wait_seconds,
                 )
             )
             print(result["status"])

@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-22T07:16:24+00:00",
+  "scope": "acceptance_run.py live stack; all final acceptance remains open",
+  "status": "implemented_tested_not_human_accepted",
+  "runId": "pc1",
+  "generationId": "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2",
+  "scheduleComponentGenerationId": "6bb6d9fd5cff2975348726192ad73d72801f39a064f644ee716d231cecab7b19",
+  "source": {
+    "commit": "d6fc790dda536d3cca582e4c4e9d1ede943114c8",
+    "branch": "claude/server-perf-optimization-e0738e",
+    "dirtyApiSource": false,
+    "treeOfApiSource": "15632f1f83eaf2bee9c45dd446acd820b6c42200"
+  },
+  "images": {
+    "motis": {
+      "reference": "ghcr.io/motis-project/motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330",
+      "present": true,
+      "id": "sha256:76a15c76bcff11c6f0595fed9a170284e49c2d9017c47bf4da6879a0e7452598",
+      "repoDigests": [
+        "ghcr.io/motis-project/motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330"
+      ],
+      "created": "2026-08-12T09:07:42.796145338Z"
+    },
+    "api": {
+      "reference": "ot-acc-api:cand-0ddcc3c",
+      "present": true,
+      "id": "sha256:8336cc528e1b6a0e92b96fb94ae6f305391ce431a3b25ef1535a4fc09bef2cd5",
+      "repoDigests": [],
+      "created": "2026-12-22T07:10:49.493509312Z"
+    },
+    "java": {
+      "reference": "eclipse-temurin:21.0.12.1_1-jre@sha256:628467024d428251da635661936d6180717b1ac1119d41c76d28a03b7293c43c",
+      "present": true,
+      "id": "sha256:a357909fafe361a99d858524d3730be9686b8045d2a8edd7bc1a8eb74db69294",
+      "repoDigests": [
+        "eclipse-temurin@sha256:628467024d428251da635661936d6180717b1ac1119d41c76d28a03b7293c43c"
+      ],
+      "created": "2026-09-25T22:38:04.501987779Z"
+    }
+  },
+  "containers": {
+    "motis": {
+      "name": "ot-acc-pc1-motis",
+      "memoryCap": "2g"
+    },
+    "photon": {
+      "name": "ot-acc-pc1-photon",
+      "memoryCap": "1g"
+    },
+    "api": {
+      "name": "ot-acc-pc1-api",
+      "memoryCap": "1g"
+    },
+    "verifier": {
+      "name": "ot-acc-pc1-verifier",
+      "memoryCap": "512m"
+    },
+    "photon-init": {
+      "name": "ot-acc-pc1-photon-init",
+      "memoryCap": "64m"
+    }
+  },
+  "cpus": "2",
+  "hostPort": 8510
+}

@@ -1,0 +1,43 @@
+# exit 0
+OpenTransit scheduled journey demo (Dizengoff Center -> Technion)
+  API:        http://127.0.0.1:8510
+  Requested:  departAt 2026-12-22T08:00:00+02:00 (Israel time)
+  Generation: 97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2 (real data, freshness current)
+  Coverage:   2026-12-21T00:00:00+02:00 .. 2027-01-20T00:00:00+02:00
+  Times:      scheduled timetable only; predicted times and delays are not provided
+  Realtime:   not_enabled
+  Alerts:     not_enabled (alerts list: None)
+  Outcome:    routes_found (3 journey(s))
+
+  Journey 1: depart 08:09 arrive 09:53 (1h44m, 2 transfer(s), walking 13m / 919 m)  [scheduled]
+    08:09-08:12  walk       START -> דיזנגוף סנטר/דיזנגוף  [scheduled]
+    08:12-08:19  bus        דיזנגוף סנטר/דיזנגוף -> ת. רכבת השלום line 62 to רמת גן_שער מזרחי שיבא (דן, service date 2026-12-22)  [scheduled]
+    08:20-08:22  walk       ת. רכבת השלום -> השלום  [scheduled]
+    08:22-09:27  rail       השלום -> חוף הכרמל line  to 156 (רכבת ישראל, service date 2026-12-22)  [scheduled]
+    09:27-09:29  walk       חוף הכרמל -> ת. רכבת חוף הכרמל  [scheduled]
+    09:33-09:47  bus        ת. רכבת חוף הכרמל -> טכניון/מעונות העמים line 1 to טכניון (אגד, service date 2026-12-22)  [scheduled]
+    09:47-09:53  walk       טכניון/מעונות העמים -> END  [scheduled]
+
+  Journey 2: depart 08:22 arrive 10:35 (2h13m, 2 transfer(s), walking 15m / 957 m)  [scheduled]
+    08:22-08:27  walk       START -> דיזנגוף סנטר/המלך ג'ורג'  [scheduled]
+    08:27-08:33  bus        דיזנגוף סנטר/המלך ג'ורג' -> ת. רכבת תל אביב - סבידור/דרך נמיר line 72 to תל אביב יפו_רכבת האוניברסיטה (דן, service date 2026-12-22)  [scheduled]
+    08:38-08:40  walk       ת. רכבת תל אביב - סבידור/דרך נמיר -> ת. רכבת תל אביב - סבידור/דרך נמיר  [scheduled]
+    08:40-10:01  bus        ת. רכבת תל אביב - סבידור/דרך נמיר -> צומת קרית טבעון line 826 to נוף הגליל_אזור תעשייה ג' (אגד, service date 2026-12-22)  [scheduled]
+    10:01-10:03  walk       צומת קרית טבעון -> צומת קרית טבעון  [scheduled]
+    10:10-10:29  bus        צומת קרית טבעון -> טכניון/בנין הספורט line 333 to חיפה_אוניברסיטה (גי.בי.טורס, service date 2026-12-22)  [scheduled]
+    10:29-10:35  walk       טכניון/בנין הספורט -> END  [scheduled]
+
+  Journey 3: depart 08:22 arrive 10:30 (2h08m, 3 transfer(s), walking 17m / 949 m)  [scheduled]
+    08:22-08:27  walk       START -> דיזנגוף סנטר/המלך ג'ורג'  [scheduled]
+    08:27-08:33  bus        דיזנגוף סנטר/המלך ג'ורג' -> ת. רכבת תל אביב - סבידור/דרך נמיר line 72 to תל אביב יפו_רכבת האוניברסיטה (דן, service date 2026-12-22)  [scheduled]
+    08:33-08:35  walk       ת. רכבת תל אביב - סבידור/דרך נמיר -> ת. רכבת תל אביב - סבידור/דרך נמיר  [scheduled]
+    08:35-09:50  bus        ת. רכבת תל אביב - סבידור/דרך נמיר -> צומת השומרים line 836 to טבריה_תחנה מרכזית (אגד, service date 2026-12-22)  [scheduled]
+    09:51-09:53  walk       צומת השומרים -> צומת השומרים  [scheduled]
+    09:53-10:03  bus        צומת השומרים -> דרך משה/השלום line 339 to חיפה_מרכזית המפרץ (גי.בי.טורס, service date 2026-12-22)  [scheduled]
+    10:03-10:05  walk       דרך משה/השלום -> דרך משה/השלום  [scheduled]
+    10:05-10:24  bus        דרך משה/השלום -> טכניון/בנין הספורט line 76 to חיפה_רמת הדר (אגד, service date 2026-12-22)  [scheduled]
+    10:24-10:30  walk       טכניון/בנין הספורט -> END  [scheduled]
+
+  Constraints: timeMode=departAt, modes=['bus', 'rail', 'light_rail'], maxAccessWalkMinutes=15, maxEgressWalkMinutes=15, maxDirectWalkMinutes=30, engineWalkCapConformance=unverified, transferWalkLimit=not_enforced
+
+# stderr

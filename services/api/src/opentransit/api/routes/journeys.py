@@ -2,7 +2,7 @@
 
 import asyncio
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from opentransit.api.schemas import (
     Coordinate,
@@ -14,7 +14,7 @@ from opentransit.api.schemas import (
     Problem,
 )
 from opentransit.core.place_ref import decode_place_ref
-from opentransit.motis import EngineFailure
+from opentransit.motis import EngineFailure, spliced_body
 from opentransit.motis_timetable import TimetableFailure
 from opentransit.pinned_trip import InvalidPinnedTrip, pinned_journey
 from opentransit.runtime import capture_snapshot
@@ -68,7 +68,9 @@ def journeys_router(settings, clock, problem) -> APIRouter:
                     if query.pinned_trip is not None:
                         result = await pinned_journey(snapshot, query)
                     else:
-                        result = await snapshot.motis.plan(query, generation, snapshot.reference)
+                        result = await snapshot.motis.plan(
+                            query, generation, snapshot.reference, spliced=True
+                        )
         except InvalidPinnedTrip:
             return problem(
                 request,
@@ -87,7 +89,7 @@ def journeys_router(settings, clock, problem) -> APIRouter:
             code = exc.code if isinstance(exc, EngineFailure) else "ENGINE_TIMEOUT"
             status = exc.status if isinstance(exc, EngineFailure) else 504
             return problem(request, status, code, "Scheduled planning is temporarily unavailable.")
-        return JourneyResponse(
+        response = JourneyResponse(
             data=JourneyData(
                 outcome="routes_found" if result.journeys else "no_route",
                 journeys=result.journeys,
@@ -105,6 +107,13 @@ def journeys_router(settings, clock, problem) -> APIRouter:
                 warnings=([] if freshness == "current" else ["STATIC_DATA_AGING"])
                 + result.warnings,
             ),
+        )
+        if not result.shapes:
+            return response
+        # The body FastAPI would write for this model, with the leg shapes taken as cached
+        # JSON instead of being serialized from coordinates again.
+        return Response(
+            content=spliced_body(response, result.shapes), media_type="application/json"
         )
 
     return router

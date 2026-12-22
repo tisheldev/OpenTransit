@@ -80,11 +80,16 @@ const rows = (page: Page) => page.getByRole("list", { name: "כל השלבים" 
 const closeButton = (page: Page) => page.getByRole("button", { name: "יציאה מהניווט" });
 
 async function expectFullyVisible(page: Page, locator: Locator): Promise<void> {
-  await expect(locator).toBeInViewport({ ratio: 1 });
-  const box = (await locator.boundingBox())!;
-  const viewport = page.viewportSize()!;
-  expect(box.y).toBeGreaterThanOrEqual(0);
-  expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  // A running simulation swaps the answer for a new element when the step changes, so the
+  // element seen in view can be gone before it is measured: measure until one reading holds.
+  await expect(async () => {
+    await expect(locator).toBeInViewport({ ratio: 1 });
+    const box = await locator.boundingBox({ timeout: 1_000 });
+    if (box === null) throw new Error("The element was replaced before it could be measured.");
+    const viewport = page.viewportSize()!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  }).toPass({ timeout: 10_000 });
 }
 
 /** The one answer and its actions in view above the sheet's bottom; the floats over the map, clear of the sheet. */

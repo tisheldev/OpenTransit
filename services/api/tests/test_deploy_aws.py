@@ -67,7 +67,7 @@ def test_committed_drafts_match_the_renderer():
 def test_recommended_budget_and_overlap_numbers():
     item = validate.budget(_task())
     assert item["taskMemoryMiB"] == 3072 and item["cpuUnits"] == 1024
-    assert item["containerLimitSumMiB"] == 2944 and item["unallocatedMiB"] == 128
+    assert item["containerLimitSumMiB"] == 3072 and item["unallocatedMiB"] == 0
     assert item["replacementOverlapMiB"] == 6144 and item["overlapHeadroomMiB"] == 2048
     four = validate.budget(_task("1vcpu-4gib"))
     assert four["replacementOverlapMiB"] == validate.CEILING_MIB  # equals, never exceeds
@@ -84,7 +84,7 @@ def test_dependency_graph_is_exactly_the_specified_order():
         "init": {},
         "motis": {"init": "SUCCESS"},
         "photon": {"init": "SUCCESS"},
-        "verifier": {"init": "SUCCESS", "motis": "HEALTHY"},
+        "verifier": {"init": "SUCCESS"},
         "api": {"verifier": "SUCCESS", "motis": "HEALTHY", "photon": "HEALTHY"},
     }
     essential = {c["name"]: c["essential"] for c in task["containerDefinitions"]}
@@ -176,7 +176,7 @@ def _mutations():
         _container(task, "init")["dependsOn"] = [{"containerName": "api", "condition": "SUCCESS"}]
 
     def success_on_essential(task):
-        _container(task, "verifier")["dependsOn"][1]["condition"] = "SUCCESS"
+        api(task)["dependsOn"][1]["condition"] = "SUCCESS"  # motis is essential
 
     def missing_edge(task):
         api(task)["dependsOn"] = [
@@ -229,7 +229,7 @@ def _mutations():
 
     def photon_heap(task):
         command = _container(task, "photon")["command"]
-        command[command.index("-Xmx512m")] = "-Xmx700m"
+        command[command.index("-Xmx160m")] = "-Xmx700m"
 
     def photon_public(task):
         command = _container(task, "photon")["command"]

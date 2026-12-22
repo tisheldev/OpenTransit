@@ -447,6 +447,8 @@ class ReconciliationResult:
 
 
 def _require_utc(value: object, label: str) -> datetime:
+    if type(value) is datetime and value.tzinfo is UTC:
+        return value  # Already what astimezone(UTC) returns; this runs for every clock.
     if not isinstance(value, datetime) or value.utcoffset() != timedelta(0):
         raise ReconciliationError(f"{label} must be an explicit UTC datetime")
     return value.astimezone(UTC)
@@ -475,8 +477,14 @@ def reconcile_profile(
     expected_engine_trip_id: str,
     expected_service_date: date,
     expected_utc_events: tuple[ExpectedUtcEvent, ...] | list[ExpectedUtcEvent],
+    projection: ProfileProjection | None = None,
 ) -> ReconciliationResult:
-    """Match exact dated identity, every ordered stop call and verified UTC event clocks."""
+    """Match exact dated identity, every ordered stop call and verified UTC event clocks.
+
+    ``projection`` may carry ``project_profile(source_profile)`` when the caller already
+    computed it: the projection is a pure function of the immutable profile, so reusing it
+    cannot change the outcome.
+    """
     if engine_profile.source_trip_id != source_profile.trip_id:
         raise ReconciliationError("Engine source trip ID differs from the full source trip ID")
     if engine_profile.service_id != source_profile.service_id:
@@ -492,7 +500,10 @@ def reconcile_profile(
     if source_stops != engine_stops:
         raise ReconciliationError("Whole ordered stop-call vectors differ")
 
-    projection = project_profile(source_profile)
+    if projection is None:
+        projection = project_profile(source_profile)
+    elif projection.profile is not source_profile:
+        raise ReconciliationError("Projection belongs to a different source profile")
     expected = tuple(expected_utc_events)
     expected_keys = tuple((event.sequence, event.ordinal, event.kind) for event in expected)
     projected_keys = tuple(

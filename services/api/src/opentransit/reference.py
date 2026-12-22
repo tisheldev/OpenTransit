@@ -5,14 +5,16 @@ large feed never needs to be retained in Python memory. Query connections are
 read-only and every page cursor is bound to its generation and query.
 
 Serving reuses a few long-lived read-only connections and keeps small per-generation
-indexes in memory (translations, the stop lookup used by departures and journeys, and
-an LRU of detail results); the file is immutable, so none of them can go stale.
+indexes in memory (translations, the stop lookup used by departures and journeys, an LRU
+of stop details and a size-bounded LRU of rendered HTTP responses); the file is
+immutable, so none of them can go stale.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import csv
 import hashlib
 import io
@@ -21,8 +23,11 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import zipfile
+from array import array
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,16 +89,41 @@ LOCALITY_TABLES = ("localities", "locality_names", "stop_localities")
 # concurrent ones are opened on demand and closed after use. The memory map and page
 # cache are per connection and bounded; the reference is immutable, so mapped pages are
 # clean and reclaimable.
+#
+# The page cache is private memory of the process, held per connection for as long as the
+# connection lives, and every read here already comes through the memory map. At 16 MiB
+# a connection the idle pool and the request threads' own connections held 60 MiB more
+# after twenty thousand mixed requests than at 2 MiB, for no measurable CPU: the
+# heaviest stop page read in 4.5 ms either way, a stop or a pattern page in 0.05 ms
+# (1 MiB costs the stop page about a tenth more).
 CONNECTION_POOL_IDLE = 4
 CONNECTION_MMAP_BYTES = 256 * 1024 * 1024
-CONNECTION_CACHE_KIB = 16 * 1024
-# Detail/list results per kind (stop, route, routes, patterns) kept per generation.
+CONNECTION_CACHE_KIB = 2 * 1024
+# Stop details kept per generation for in-process callers (departures look up stations).
+# An ordinary stop's detail is about 4 KB and a national hub's up to 440 KB (every route it
+# serves), so the entries are also bounded by what they hold: 256 ordinary stops are about
+# 1 MB, 256 hubs would be 15 MB or more.
 DETAIL_CACHE_ENTRIES = 256
+DETAIL_CACHE_BYTES = 4 * 1024 * 1024
+# Rendered reference responses per generation (API-PERF ref): bounded by their UTF-8 size,
+# about a third of what the same results cost as Python objects. The largest page (a
+# national hub's lines with every pattern) is about 0.7 MB; bigger ones are not kept.
+RESPONSE_CACHE_BYTES = 16 * 1024 * 1024
+RESPONSE_CACHE_ENTRIES = 4096
+RESPONSE_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024
+# Accounted per entry on top of its bytes: the key tuple, the LRU slot and two bytes objects.
+_RESPONSE_ENTRY_OVERHEAD = 512
 # The translation pairs served by stop() and route(), indexed once per store (1.1).
 SERVED_TRANSLATIONS = (("stops", "stop_name"), ("routes", "route_long_name"))
 LOCALITY_PROVENANCE_KEY = "localityProvenance"
 # A stop's lines (board 7): routes per page; each carries its patterns' ordered stops.
 MAX_STOP_LINES_PAGE = 50
+# A stop that, with its platforms, is on at least this many routes has a large lines page
+# (about 60 KiB and half a millisecond per route with every pattern's stops); the API
+# renders only a few of those at a time. A quarter of the national stops.
+BUSY_STOP_ROUTES = 8
+_INTEGER = frozenset({int})
+_TEXT = frozenset({str})
 _BASIC_ROUTE_TYPE_MODES = {
     0: "light_rail",
     1: "light_rail",
@@ -329,11 +359,34 @@ def attested_integrity_sha256(entry: object) -> str | None:
     return sha256
 
 
-def _content_hash(connection: sqlite3.Connection, schema_version: int | None = None) -> str:
+def content_check_record(sha256: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    """What a passed content identity check of the bytes with ``sha256`` attests.
+
+    The recorded identity, the schema whose table set it covers and this code's timing
+    policy, which the identity hashes in: a verifier running other rules records another
+    policy, and its record then matches nothing here.
+    """
+    return {
+        "check": "content-sha256",
+        "sha256": sha256,
+        "contentSha256": metadata.get("contentSha256"),
+        "schemaVersion": metadata.get("schemaVersion"),
+        "timingPolicy": _timing_policy(),
+    }
+
+
+def _content_hash(
+    connection: sqlite3.Connection, schema_version: int | None = None, *, rendered: bool = False
+) -> str:
     """Content identity under the rules of ``schema_version`` (default: the file's own).
 
     A file is always hashed by the version it records, never recomputed with a newer
     table set: a schema-2 file has no locality tables and no locality provenance.
+
+    The identity is the SHA-256 of one compact JSON array per row (Python ``json``, no ASCII
+    escaping) in full-column order. ``rendered`` lets SQLite render the eligible tables'
+    rows instead (``_sqlite_rendered_lines``); only verification uses it, and it never
+    decides alone (``_content_matches``). The build always hashes the Python rendering.
     """
     if schema_version is None:
         recorded = connection.execute(
@@ -346,14 +399,20 @@ def _content_hash(connection: sqlite3.Connection, schema_version: int | None = N
     digest.update(json.dumps(_timing_policy(), sort_keys=True, separators=(",", ":")).encode())
     digest.update(b"\n")
     for table in tables_for_schema(schema_version):
-        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+        info = connection.execute(f"PRAGMA table_info({table})").fetchall()
+        columns = [row[1] for row in info]
         if not columns:
             raise ValueError(f"Reference database lacks its schema {schema_version} table {table}")
         order = ", ".join(f'"{name}"' for name in columns)
-        for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}'):
-            digest.update(
-                json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")).encode()
+        if rendered and _sqlite_renders_table(connection, table, info):
+            cursor = connection.execute(
+                f'SELECT json_array({order}) || char(10) FROM "{table}" ORDER BY {order}'
             )
+            while rows := cursor.fetchmany(4096):
+                digest.update("".join([row[0] for row in rows]).encode())
+            continue
+        for row in connection.execute(f'SELECT {order} FROM "{table}" ORDER BY {order}'):
+            digest.update(_ROW_JSON(tuple(row)).encode())
             digest.update(b"\n")
     if schema_version >= 3:
         # Locality provenance (OSM PBF and context hashes) is part of the content identity;
@@ -364,6 +423,97 @@ def _content_hash(connection: sqlite3.Connection, schema_version: int | None = N
         if provenance is not None:
             digest.update(LOCALITY_PROVENANCE_KEY.encode() + b"\n" + provenance[0].encode() + b"\n")
     return digest.hexdigest()
+
+
+# What json.dumps(row, ensure_ascii=False, separators=(",", ":")) runs, built once: dumps
+# constructs this same encoder on every call when given non-default arguments.
+_ROW_JSON = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
+def _content_matches(connection: sqlite3.Connection, schema_version: int, expected: object) -> bool:
+    """Whether the content identity equals ``expected``, preferring the SQLite rendering.
+
+    Startup verification spends most of its time turning rows into Python objects and JSON
+    (about a minute on one core for the national reference; SQLite renders the same bytes
+    about 2.5 times faster). A rendered digest that equals ``expected`` proves the Python
+    rendering does too: SHA-256 is collision resistant and both renderings are injective
+    JSON of the same rows in the same order, so equal byte streams mean equal rows and
+    equal bytes. Any other outcome (a mismatch, an SQLite error such as a BLOB value) is
+    decided by the Python rendering alone, so the verdict is always the reference rule's.
+    """
+    if _sqlite_json_agrees():
+        try:
+            if _content_hash(connection, schema_version, rendered=True) == expected:
+                return True
+        except sqlite3.Error:
+            pass
+    return _content_hash(connection, schema_version) == expected
+
+
+_SQLITE_JSON_AGREES: bool | None = None
+
+
+def _sqlite_json_agrees() -> bool:
+    """Self-test: SQLite's json_array renders the value kinds it is used for like Python.
+
+    Every ASCII character (each control character and quote/backslash escape lives there;
+    both leave all other characters verbatim), non-ASCII samples, the int64 extremes and
+    NULL. A linked SQLite that renders differently disables the SQLite path instead of
+    making every startup hash twice.
+    """
+    global _SQLITE_JSON_AGREES
+    if _SQLITE_JSON_AGREES is None:
+        text = "".join(map(chr, range(128))) + "é\u05d0\u2028\u2029\ufeff\U0001f68c"
+        values = (text, -(2**63), 2**63 - 1, 0, None)
+        try:
+            probe = sqlite3.connect(":memory:")
+            try:
+                rendered = probe.execute("SELECT json_array(?, ?, ?, ?, ?)", values).fetchone()[0]
+            finally:
+                probe.close()
+            _SQLITE_JSON_AGREES = rendered == _ROW_JSON(values)
+        except sqlite3.Error:
+            _SQLITE_JSON_AGREES = False
+    return _SQLITE_JSON_AGREES
+
+
+def _column_affinity(declared: str) -> str:
+    """SQLite's column affinity for a declared type (datatype3.html, section 3.1)."""
+    declared = declared.upper()
+    if "INT" in declared:
+        return "integer"
+    if "CHAR" in declared or "CLOB" in declared or "TEXT" in declared:
+        return "text"
+    if "BLOB" in declared or not declared:
+        return "blob"
+    if "REAL" in declared or "FLOA" in declared or "DOUB" in declared:
+        return "real"
+    return "numeric"
+
+
+def _sqlite_renders_table(connection: sqlite3.Connection, table: str, info: list) -> bool:
+    """Whether json_array renders every row of ``table`` exactly like ``_ROW_JSON``.
+
+    It does for integers, NULLs and text (``_sqlite_json_agrees``), but formats reals with
+    15 significant digits where Python uses the shortest round trip. So no REAL may occur:
+    a REAL-affinity column rules the table out; a text-affinity column cannot hold one
+    (numbers stored there become text); for every other column ``sum()`` stays an integer
+    (or NULL) only if each value is an integer or NULL, and any other value, overflow or
+    error rules the table out too.
+    """
+    affinities = {row[1]: _column_affinity(row[2] or "") for row in info}
+    if "real" in affinities.values():
+        return False
+    checked = [name for name, affinity in affinities.items() if affinity != "text"]
+    if not checked:
+        return True
+    try:
+        kinds = connection.execute(
+            "SELECT " + ", ".join(f'typeof(sum("{name}"))' for name in checked) + f' FROM "{table}"'
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return all(kind in {"integer", "null"} for kind in kinds)
 
 
 def _timing_policy() -> dict[str, Any]:
@@ -1025,7 +1175,8 @@ class _TranslationIndex:
             "priority DESC, translation_id",
             (table_name, field_name),
         ):
-            lang = lang.casefold()
+            # A handful of language tags repeat on every row: one shared string each.
+            lang = sys.intern(lang.casefold())
             self.by_record.setdefault(record_id, {}).setdefault(lang, translation)
             if record_id == "" and field_value is not None:
                 self.by_value.setdefault(field_value, {}).setdefault(lang, translation)
@@ -1037,13 +1188,107 @@ class _TranslationIndex:
                 translations.setdefault(lang, translation)
         return translations
 
+    def stop_translations(self, source_id: str, name: str | None) -> dict[str, str]:
+        """A search candidate's translations: its own rows first, then the rows for its name.
 
-@dataclass(frozen=True)
+        ``resolve`` for every stop with a source ID. The index files the feed's by-name rows
+        under the empty record ID as well, which is not a stop: a stop whose source ID is
+        empty has no rows of its own and takes only the ones for its name.
+        """
+        if source_id:
+            return self.resolve(source_id, name)
+        return dict(self.by_value.get(name, {})) if name is not None else {}
+
+
+class ResponseCache:
+    """Thread-safe LRU of rendered responses (tuples of ``bytes``) bounded by total size.
+
+    Values are immutable, so hits need no defensive copy. Two requests racing on one key
+    store equal bytes; the later store wins.
+    """
+
+    def __init__(
+        self,
+        max_bytes: int = RESPONSE_CACHE_BYTES,
+        max_entries: int = RESPONSE_CACHE_ENTRIES,
+        max_entry_bytes: int = RESPONSE_CACHE_MAX_ENTRY_BYTES,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.max_entry_bytes = max_entry_bytes
+        self._entries: OrderedDict[Any, tuple[tuple[bytes, ...], int]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.bytes = 0
+
+    def get(self, key) -> tuple[bytes, ...] | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[0]
+
+    def put(self, key, value: tuple[bytes, ...]) -> None:
+        size = sum(len(part) for part in value) + _RESPONSE_ENTRY_OVERHEAD
+        if size > self.max_entry_bytes:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self.bytes -= previous[1]
+            self._entries[key] = (value, size)
+            self.bytes += size
+            while self.bytes > self.max_bytes or len(self._entries) > self.max_entries:
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self.bytes -= evicted
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self.bytes = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+@dataclass(frozen=True, slots=True)
 class _StopRef:
     stop_id: str
     source_id: str
     platform_code: str | None
     children: tuple[tuple[str, str, str | None], ...]
+
+
+class StopPoints:
+    """Every stop with a position, sorted by latitude: compact arrays built once per store.
+
+    ``box`` answers ``latitude BETWEEN south AND north AND longitude BETWEEN west AND
+    east`` exactly as SQLite does (inclusive comparisons of the same stored doubles; a
+    stop without both coordinates never matches), without reading or building a row per
+    candidate. About 0.9 MB for the national feed; the ID strings are shared with the
+    stop lookup.
+    """
+
+    def __init__(self, points: list[tuple[float, float, str]]) -> None:
+        points.sort(key=lambda point: point[0])
+        self.latitudes = array("d", (point[0] for point in points))
+        self.longitudes = array("d", (point[1] for point in points))
+        self.stop_ids = [point[2] for point in points]
+
+    def box(self, south: float, north: float, west: float, east: float) -> list[int]:
+        """Indexes of the points inside the box, in latitude order."""
+        longitudes = self.longitudes
+        return [
+            index
+            for index in range(
+                bisect.bisect_left(self.latitudes, south),
+                bisect.bisect_right(self.latitudes, north),
+            )
+            if west <= longitudes[index] <= east
+        ]
+
+    def __len__(self) -> int:
+        return len(self.stop_ids)
 
 
 class ReferenceStore:
@@ -1057,6 +1302,8 @@ class ReferenceStore:
         cursor_generation_id: str | None = None,
         integrity_attested_sha256: str | None = None,
         digests: ArtifactDigests | None = None,
+        content_attestation: object = None,
+        serving: bool = True,
     ) -> None:
         """Open and verify a reference database.
 
@@ -1067,6 +1314,17 @@ class ReferenceStore:
         (``attested_integrity_sha256``). Identical bytes cannot fail a check they passed,
         so any corruption or tampering since then changes the digest and is refused here.
         ``digests`` reuses a digest already computed during the same startup.
+
+        The content identity check (``contentSha256`` recomputed from every row, about a
+        minute on one core) runs unless ``content_attestation`` is a ``content_check``
+        record that equals the one this store would write for the same bytes: same file
+        SHA-256 (computed here, through ``digests``, in this process), same recorded content
+        identity, schema and timing policy. The verifier writes that record into its probe
+        report after running the full check on those bytes, so the same check is not run
+        twice on identical bytes in one task startup. Anything else runs the full check.
+
+        ``serving=False`` opens the store for verification only: metadata and every check
+        above, but none of the serving indexes; such a store answers no queries.
         """
         self.path = Path(path)
         if not self.path.is_file():
@@ -1084,10 +1342,10 @@ class ReferenceStore:
         self._closed = False
         self._stations: list[tuple[dict[str, Any], frozenset[str]]] | None = None
         self._station_lock = threading.Lock()
-        self._details = {
-            kind: ResultCache(DETAIL_CACHE_ENTRIES)
-            for kind in ("stop", "route", "routes", "patterns", "lines")
-        }
+        self._siblings: dict[tuple[str, str], tuple[str, ...]] | None = None
+        self._details = {"stop": ResultCache(DETAIL_CACHE_ENTRIES, DETAIL_CACHE_BYTES)}
+        # Filled by the HTTP layer (api.routes.reference); dies with this store.
+        self.response_cache = ResponseCache()
         # Verification uses its own connection, closed before the store is returned, so
         # no handle is held on the file until the first served request.
         connection = self._open_connection()
@@ -1112,13 +1370,37 @@ class ReferenceStore:
             # no sqlite3.Row object is built per row of the full ordered scan. No startup
             # saving was measurable on oct1b (api-startup-integrity-20261002-01.json).
             connection.row_factory = None
-            if _content_hash(connection, schema_version) != values.get("contentSha256"):
-                raise ValueError("Reference database content verification failed")
-            self._translation_index = {
-                pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
-            }
-            self._stop_refs = self._load_stop_refs(connection)
-            self._stop_facets = load_stop_facets(connection, route_type_mode)
+            # The record binds the digest of the bytes opened here; without a startup's
+            # digests or an attestation to check, no extra full read is spent on it.
+            record = None
+            if digests is not None or content_attestation is not None:
+                digests = ArtifactDigests() if digests is None else digests
+                record = content_check_record(digests.sha256(self.path), values)
+            if record is not None and content_attestation == record:
+                self.content_verification = "probe-attested"
+                self.content_check = None
+            else:
+                if not _content_matches(connection, schema_version, values.get("contentSha256")):
+                    raise ValueError("Reference database content verification failed")
+                self.content_verification = "content-hash"
+                self.content_check = record
+            if serving:
+                self._translation_index = {
+                    pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
+                }
+                self._stop_refs, self.stop_points = self._load_stop_refs(connection)
+                self._busy_stops = self._load_busy_stops(connection, self._stop_refs)
+                # Keyed by the lookup's own ID strings (same order, equal keys): one copy
+                # of every stop ID is kept for the store instead of one per index.
+                refs = self._stop_refs
+                self._stop_facets = {
+                    (
+                        ref.stop_id
+                        if (ref := refs.get(stop_id)) is not None and ref.stop_id == stop_id
+                        else stop_id
+                    ): facets
+                    for stop_id, facets in load_stop_facets(connection, route_type_mode).items()
+                }
         finally:
             connection.close()
         # A composed public generation can reuse these immutable bytes. Verify
@@ -1144,6 +1426,11 @@ class ReferenceStore:
         connection.execute("PRAGMA query_only=ON")
         connection.execute(f"PRAGMA mmap_size={CONNECTION_MMAP_BYTES}")
         connection.execute(f"PRAGMA cache_size=-{CONNECTION_CACHE_KIB}")
+        # Sorts that outgrow the page cache stay in memory instead of spilling to a temp
+        # file: with the 2 MiB cache the ordered translations scan at open (8 to 12 MiB)
+        # would otherwise need a writable temp directory, which the store never needed at
+        # 16 MiB. No request read was seen to sort that much.
+        connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
     @contextmanager
@@ -1175,22 +1462,85 @@ class ReferenceStore:
             connection.close()
 
     @staticmethod
-    def _load_stop_refs(connection: sqlite3.Connection) -> dict[str, _StopRef]:
+    def _load_stop_refs(
+        connection: sqlite3.Connection,
+    ) -> tuple[dict[str, _StopRef], StopPoints]:
+        """The stop lookup and the stop positions, from one scan of ``stops``."""
         rows = connection.execute(
-            "SELECT stop_id, source_id, platform_code, parent_station FROM stops ORDER BY stop_id"
+            "SELECT stop_id, source_id, platform_code, parent_station, latitude, longitude "
+            "FROM stops ORDER BY stop_id"
         ).fetchall()
         children: dict[str, list[tuple[str, str, str | None]]] = {}
-        for stop_id, source_id, platform_code, parent in rows:
+        for stop_id, source_id, platform_code, parent, _, _ in rows:
             if parent is not None:
                 children.setdefault(parent, []).append((stop_id, source_id, platform_code))
         by_stop_id: dict[str, _StopRef] = {}
         by_source_id: dict[str, _StopRef] = {}
-        for stop_id, source_id, platform_code, _ in rows:
+        points = []
+        for stop_id, source_id, platform_code, _, latitude, longitude in rows:
             ref = _StopRef(stop_id, source_id, platform_code, tuple(children.get(stop_id, ())))
             by_stop_id[stop_id] = ref
             by_source_id[source_id] = ref
+            if latitude is not None and longitude is not None:
+                points.append((latitude, longitude, stop_id))
         # stop() matches either column; a stop ID wins over another stop's source ID.
-        return {**by_source_id, **by_stop_id}
+        return {**by_source_id, **by_stop_id}, StopPoints(points)
+
+    # Until a serving store loads them, no stop counts as busy.
+    _busy_stops: frozenset[str] = frozenset()
+
+    @staticmethod
+    def _load_busy_stops(
+        connection: sqlite3.Connection, refs: dict[str, _StopRef]
+    ) -> frozenset[str]:
+        """Stops on at least ``BUSY_STOP_ROUTES`` routes, counting their platforms' routes.
+
+        ``route_stops`` has one row per route and stop, so the sum over a stop and its
+        platforms is an upper bound of the distinct routes its lines page can list. One
+        scan of the covering stop index (about 30 ms nationally); the IDs are the lookup's
+        own strings.
+        """
+        try:
+            counts = {
+                stop_id: count
+                for stop_id, count in connection.execute(
+                    "SELECT stop_id, count(*) FROM route_stops "
+                    "INDEXED BY route_stops_stop_idx GROUP BY stop_id"
+                )
+            }
+        except sqlite3.Error:
+            # Only advice for scheduling: a file this cannot be read from still opens, no
+            # page counts as large, and each read fails or succeeds as it did before.
+            return frozenset()
+        return frozenset(
+            ref.stop_id
+            for stop_id, ref in refs.items()
+            if stop_id == ref.stop_id
+            and counts.get(stop_id, 0) + sum(counts.get(child[0], 0) for child in ref.children)
+            >= BUSY_STOP_ROUTES
+        )
+
+    def lines_page_is_large(self, stop_id: str, limit: int) -> bool:
+        """Whether ``stop_lines`` for this stop and page size can list many routes.
+
+        From memory, for callers deciding how to schedule the read: false means the page
+        has fewer than ``BUSY_STOP_ROUTES`` routes whatever the cursor and patterns.
+        """
+        return (
+            limit >= BUSY_STOP_ROUTES
+            and public_stop_id(stop_id.removeprefix(STOP_PREFIX)) in self._busy_stops
+        )
+
+    def _stop_rows(self, connection: sqlite3.Connection, stop_ids: list[str]) -> dict:
+        """Full ``stops`` rows by stop ID (primary-key lookups, at most 500 per statement)."""
+        rows = {}
+        for chunk_start in range(0, len(stop_ids), 500):
+            chunk = stop_ids[chunk_start : chunk_start + 500]
+            for row in connection.execute(
+                f"SELECT * FROM stops WHERE stop_id IN ({','.join('?' * len(chunk))})", chunk
+            ):
+                rows[row["stop_id"]] = row
+        return rows
 
     def stop_ref(self, stop_id: str) -> dict[str, Any] | None:
         """The identity fields departures and journeys need, from memory (no SQLite, no I/O).
@@ -1332,29 +1682,32 @@ class ReferenceStore:
         lat_delta = radius_m / 110_574
         lon_scale = max(0.01, math.cos(math.radians(latitude)))
         lon_delta = min(180, radius_m / (111_320 * lon_scale))
-        with self._connect() as connection:
-            candidates = connection.execute(
-                "SELECT * FROM stops WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?",
-                (
-                    max(-90, latitude - lat_delta),
-                    min(90, latitude + lat_delta),
-                    max(-180, longitude - lon_delta),
-                    min(180, longitude + lon_delta),
-                ),
-            ).fetchall()
-            found = []
-            for row in candidates:
-                distance = _distance_m(latitude, longitude, row["latitude"], row["longitude"])
-                if distance <= radius_m:
-                    item = self._listed_stop_item(row)
-                    item["distance_m"] = distance
-                    found.append(item)
-        found.sort(key=lambda row: (row["distance_m"], row["stop_id"]))
+        # The same box and distance test as the former SQL scan, on the in-memory positions;
+        # only the page's rows are read. (distance, stop_id) pairs sort like the items did.
+        points = self.stop_points
+        latitudes, longitudes, stop_ids = points.latitudes, points.longitudes, points.stop_ids
+        found = []
+        for index in points.box(
+            max(-90, latitude - lat_delta),
+            min(90, latitude + lat_delta),
+            max(-180, longitude - lon_delta),
+            min(180, longitude + lon_delta),
+        ):
+            distance = _distance_m(latitude, longitude, latitudes[index], longitudes[index])
+            if distance <= radius_m:
+                found.append((distance, stop_ids[index]))
+        found.sort()
         if after is not None:
-            found = [row for row in found if [row["distance_m"], row["stop_id"]] > after]
-        return self._page(
-            found[: limit + 1], limit, query, lambda row: [row["distance_m"], row["stop_id"]]
-        )
+            found = [pair for pair in found if list(pair) > after]
+        page = found[: limit + 1]
+        with self._connect() as connection:
+            rows = self._stop_rows(connection, [stop_id for _, stop_id in page])
+        items = []
+        for distance, stop_id in page:
+            item = self._listed_stop_item(rows[stop_id])
+            item["distance_m"] = distance
+            items.append(item)
+        return self._page(items, limit, query, lambda row: [row["distance_m"], row["stop_id"]])
 
     def stops_in_bbox(
         self,
@@ -1416,20 +1769,31 @@ class ReferenceStore:
                 if len(found) > limit:
                     break
             return self._page(found, limit, query, lambda row: [row["stop_id"]])
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM stops WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? "
-                "AND stop_id > ? ORDER BY stop_id" + ("" if selected else " LIMIT ?"),
-                (south, north, west, east, start) + (() if selected else (limit + 1,)),
+        # The former SQL (the box, stop_id > start, ORDER BY stop_id, the first limit + 1
+        # whose mode matches) on the in-memory positions and facets; only those rows are read.
+        # Python orders str by code point, SQLite TEXT by UTF-8 bytes: the same order. A
+        # cursor position SQLite could not bind (a lone surrogate) is still refused.
+        start.encode("utf-8")
+        stop_ids = self.stop_points.stop_ids
+        candidates = sorted(
+            stop_id
+            for stop_id in (
+                stop_ids[index] for index in self.stop_points.box(south, north, west, east)
             )
-            found = []
-            for row in rows:
-                item = self._listed_stop_item(row)
-                if selected is not None and item["mode"] not in selected:
+            if stop_id > start
+        )
+        page = []
+        for stop_id in candidates:
+            if selected is not None:
+                mode = self._stop_facets.get(stop_id, _NO_STOP_FACETS).mode
+                if mode not in selected:
                     continue
-                found.append(item)
-                if len(found) > limit:
-                    break
+            page.append(stop_id)
+            if len(page) > limit:
+                break
+        with self._connect() as connection:
+            rows = self._stop_rows(connection, page)
+        found = [self._listed_stop_item(rows[stop_id]) for stop_id in page]
         return self._page(found, limit, query, lambda row: [row["stop_id"]])
 
     def _station_items(self) -> list[tuple[dict[str, Any], frozenset[str]]]:
@@ -1468,6 +1832,27 @@ class ReferenceStore:
             ]
             return self._stations
 
+    def _sibling_routes(self, connection: sqlite3.Connection) -> dict[tuple[str, str], tuple]:
+        """Route IDs by (agency_id, the part of route_desc before its first '-'), built once.
+
+        The answer of ``agency_id=? AND description LIKE '<code>-%' ORDER BY route_id``
+        for a line code (digits, so no LIKE wildcard and no case): exactly the routes of
+        that agency whose description starts with the code and a '-'. About 0.5 MB.
+        """
+        with self._station_lock:
+            if self._siblings is None:
+                groups: dict[tuple[str, str], list[str]] = {}
+                for route_id, agency_id, description in connection.execute(
+                    "SELECT route_id, agency_id, description FROM routes ORDER BY route_id"
+                ):
+                    if agency_id is None or description is None or "-" not in description:
+                        continue
+                    groups.setdefault((agency_id, description.split("-", 1)[0]), []).append(
+                        route_id
+                    )
+                self._siblings = {key: tuple(route_ids) for key, route_ids in groups.items()}
+            return self._siblings
+
     def read_rows(self, sql: str, parameters: tuple | list = ()) -> list[sqlite3.Row]:
         """Rows of one read-only query, for modules that index this generation themselves.
 
@@ -1502,7 +1887,14 @@ class ReferenceStore:
             "bearing_source": facets.bearing_source,
         }
 
-    def stop(self, stop_id: str) -> dict[str, Any] | None:
+    def stop(self, stop_id: str, *, cached: bool = True) -> dict[str, Any] | None:
+        """A stop with its translations, children, routes and parent.
+
+        ``cached`` keeps the result in the per-generation LRU (for in-process callers); the
+        HTTP layer caches its rendered response instead and passes False.
+        """
+        if not cached:
+            return self._stop(stop_id)
         return self._cached("stop", (stop_id,), lambda: self._stop(stop_id))
 
     def _stop(self, stop_id: str) -> dict[str, Any] | None:
@@ -1566,6 +1958,8 @@ class ReferenceStore:
                 )
             }
             localities_by_stop: dict[str, list[str]] = {}
+            # A few hundred localities are named once per stop: one shared string each.
+            locality_keys: dict[str, str] = {}
             for stop_id, locality_key in (
                 connection.execute(
                     "SELECT stop_id, locality_id FROM stop_localities ORDER BY stop_id, locality_id"
@@ -1573,40 +1967,27 @@ class ReferenceStore:
                 if self.has_localities
                 else ()
             ):
-                localities_by_stop.setdefault(stop_id, []).append(locality_key)
-            stops_by_source_id = {row["source_id"]: row for row in rows}
-            source_ids_by_name: dict[str, list[str]] = {}
-            for row in rows:
-                if row["name"] is not None:
-                    source_ids_by_name.setdefault(row["name"], []).append(row["source_id"])
-            translations: dict[str, dict[str, str]] = {}
-            for row in connection.execute(
-                "SELECT record_id, field_value, lang, translation "
-                "FROM translations "
-                "WHERE table_name='stops' AND field_name='stop_name' "
-                "AND (record_sub_id IS NULL OR record_sub_id='') "
-                "ORDER BY CASE WHEN record_id<>'' THEN 0 ELSE 1 END, "
-                "priority DESC, translation_id"
-            ):
-                record_id = row["record_id"]
-                if record_id:
-                    target_ids = (record_id,) if record_id in stops_by_source_id else ()
-                else:
-                    target_ids = source_ids_by_name.get(row["field_value"], ())
-                for source_id in target_ids:
-                    translations.setdefault(source_id, {}).setdefault(
-                        row["lang"].casefold(), row["translation"]
-                    )
-        return [
-            {
-                **self._stop_item(row),
-                "translations": translations.get(row["source_id"], {}),
-                "route_count": route_counts.get(row["stop_id"], 0),
-                "rail": row["stop_id"] in rail_stop_ids,
-                "locality_ids": localities_by_stop.get(row["stop_id"], []),
-            }
-            for row in rows
-        ]
+                localities_by_stop.setdefault(stop_id, []).append(
+                    locality_keys.setdefault(locality_key, locality_key)
+                )
+        # The stop-name translations are the ones stop() serves, from the index this store
+        # already holds: the same rows in the same order, so the same first translation per
+        # language, without a second copy of every translated name. The ID strings are the
+        # stop lookup's own.
+        names = self._translation_index[("stops", "stop_name")]
+        refs = self._stop_refs
+        candidates = []
+        for row in rows:
+            item = self._stop_item(row)
+            ref = refs.get(item["stop_id"])
+            if ref is not None and ref.stop_id == item["stop_id"]:
+                item["stop_id"], item["source_id"] = ref.stop_id, ref.source_id
+            item["translations"] = names.stop_translations(item["source_id"], item["name"])
+            item["route_count"] = route_counts.get(item["stop_id"], 0)
+            item["rail"] = item["stop_id"] in rail_stop_ids
+            item["locality_ids"] = localities_by_stop.get(item["stop_id"], [])
+            candidates.append(item)
+        return candidates
 
     def search_localities(self) -> list[dict[str, Any]]:
         """Localities with their searchable names and representative point (no polygons).
@@ -1649,19 +2030,6 @@ class ReferenceStore:
         short_name: str | None = None,
         limit: int = DEFAULT_PAGE_SIZE,
         cursor: str | None = None,
-    ) -> dict[str, Any]:
-        key = (stop_id, agency_id, short_name, limit, cursor)
-        return self._cached(
-            "routes", key, lambda: self._routes(stop_id, agency_id, short_name, limit, cursor)
-        )
-
-    def _routes(
-        self,
-        stop_id: str | None,
-        agency_id: str | None,
-        short_name: str | None,
-        limit: int,
-        cursor: str | None,
     ) -> dict[str, Any]:
         limit = _page_limit(limit)
         if stop_id is None and agency_id is None and short_name is None:
@@ -1707,11 +2075,6 @@ class ReferenceStore:
         route_id: str,
         pattern_limit: int = DEFAULT_PAGE_SIZE,
     ) -> dict[str, Any] | None:
-        return self._cached(
-            "route", (route_id, pattern_limit), lambda: self._route(route_id, pattern_limit)
-        )
-
-    def _route(self, route_id: str, pattern_limit: int) -> dict[str, Any] | None:
         pattern_limit = _page_limit(pattern_limit)
         source_id = route_id.removeprefix(ROUTE_PREFIX)
         with self._connect() as connection:
@@ -1758,11 +2121,6 @@ class ReferenceStore:
         limit: int = DEFAULT_PAGE_SIZE,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        return self._cached(
-            "patterns", (route_id, limit, cursor), lambda: self._patterns(route_id, limit, cursor)
-        )
-
-    def _patterns(self, route_id: str, limit: int, cursor: str | None) -> dict[str, Any]:
         limit = _page_limit(limit)
         normalized_route = public_route_id(route_id.removeprefix(ROUTE_PREFIX))
         query = {"kind": "patterns", "route": normalized_route}
@@ -1787,6 +2145,112 @@ class ReferenceStore:
                 found.append(item)
         return self._page(found, limit, query, lambda row: [row["pattern_id"]])
 
+    @staticmethod
+    def _pattern_call_rows(
+        connection: sqlite3.Connection, pattern_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Each pattern's calls in sequence order, read one row per call.
+
+        The reference reading ``_pattern_calls`` must equal; it serves the page itself
+        when a stored value is not of its column's declared type.
+        """
+        calls: dict[str, list[dict[str, Any]]] = {}
+        for chunk_start in range(0, len(pattern_ids), 500):
+            chunk = pattern_ids[chunk_start : chunk_start + 500]
+            for call in connection.execute(
+                "SELECT ps.pattern_id, ps.sequence, ps.stop_id, s.name, s.latitude, "
+                "s.longitude, ps.pickup_type, ps.drop_off_type FROM pattern_stops ps "
+                "JOIN stops s ON s.stop_id=ps.stop_id "
+                f"WHERE ps.pattern_id IN ({','.join('?' * len(chunk))}) "
+                "ORDER BY ps.pattern_id, ps.sequence",
+                chunk,
+            ):
+                calls.setdefault(call["pattern_id"], []).append(
+                    {
+                        "stop_id": call["stop_id"],
+                        "name": call["name"],
+                        "latitude": call["latitude"],
+                        "longitude": call["longitude"],
+                        "pickup_type": call["pickup_type"],
+                        "drop_off_type": call["drop_off_type"],
+                    }
+                )
+        return calls
+
+    @classmethod
+    def _pattern_calls(
+        cls, connection: sqlite3.Connection, pattern_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Each pattern's calls in sequence order: what ``_pattern_call_rows`` returns.
+
+        A busy stop's page has thousands of calls at about a thousand distinct stops, and
+        the sqlite3 module hands the interpreter lock over once per row it steps. So the
+        calls arrive as one row per pattern (JSON arrays of the integer and text columns,
+        which SQLite's JSON carries exactly), each stop's name and position are read once,
+        and equal calls of the page are one shared dict: treat the result as read-only.
+        Positions are REAL, which JSON text does not carry exactly, so they come as values.
+        """
+        cursor = connection.cursor()
+        cursor.row_factory = None
+        grouped = []
+        for chunk_start in range(0, len(pattern_ids), 500):
+            chunk = pattern_ids[chunk_start : chunk_start + 500]
+            for pattern_id, *arrays in cursor.execute(
+                "SELECT pattern_id, json_group_array(sequence), json_group_array(stop_id), "
+                "json_group_array(pickup_type), json_group_array(drop_off_type) FROM ("
+                "SELECT pattern_id, sequence, stop_id, pickup_type, drop_off_type "
+                f"FROM pattern_stops WHERE pattern_id IN ({','.join('?' * len(chunk))}) "
+                "ORDER BY pattern_id, sequence) GROUP BY pattern_id",
+                chunk,
+            ):
+                sequences, stop_ids, pickups, drop_offs = map(json.loads, arrays)
+                if not (
+                    set(map(type, sequences)) <= _INTEGER
+                    and set(map(type, pickups)) <= _INTEGER
+                    and set(map(type, drop_offs)) <= _INTEGER
+                    and set(map(type, stop_ids)) <= _TEXT
+                ):
+                    return cls._pattern_call_rows(connection, pattern_ids)
+                if sequences != sorted(sequences):  # An aggregate's input order is not promised.
+                    order = sorted(range(len(sequences)), key=sequences.__getitem__)
+                    stop_ids = [stop_ids[index] for index in order]
+                    pickups = [pickups[index] for index in order]
+                    drop_offs = [drop_offs[index] for index in order]
+                grouped.append((pattern_id, stop_ids, pickups, drop_offs))
+        wanted = list(
+            dict.fromkeys(stop_id for _, stop_ids, _, _ in grouped for stop_id in stop_ids)
+        )
+        stops = {}
+        for chunk_start in range(0, len(wanted), 500):
+            chunk = wanted[chunk_start : chunk_start + 500]
+            for row in cursor.execute(
+                "SELECT stop_id, name, latitude, longitude FROM stops "
+                f"WHERE stop_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                stops[row[0]] = row
+        shared: dict[tuple, dict[str, Any] | None] = {}
+        calls: dict[str, list[dict[str, Any]]] = {}
+        for pattern_id, stop_ids, pickups, drop_offs in grouped:
+            pattern_calls = []
+            for key in zip(stop_ids, pickups, drop_offs, strict=True):
+                call = shared.get(key, shared)
+                if call is shared:  # First call of this kind on the page.
+                    stop = stops.get(key[0])
+                    call = shared[key] = stop and {
+                        "stop_id": key[0],
+                        "name": stop[1],
+                        "latitude": stop[2],
+                        "longitude": stop[3],
+                        "pickup_type": key[1],
+                        "drop_off_type": key[2],
+                    }
+                if call is not None:  # A call at a stop without a row was never listed.
+                    pattern_calls.append(call)
+            if pattern_calls:
+                calls[pattern_id] = pattern_calls
+        return calls
+
     def stop_lines(
         self,
         stop_id: str,
@@ -1800,14 +2264,6 @@ class ReferenceStore:
         from); with ``all_patterns`` the route's other patterns, such as the opposite
         direction across the road, are included with ``serves_stop`` false. Paged by route.
         """
-        key = (stop_id, limit, cursor, all_patterns)
-        return self._cached(
-            "lines", key, lambda: self._stop_lines(stop_id, limit, cursor, all_patterns)
-        )
-
-    def _stop_lines(
-        self, stop_id: str, limit: int, cursor: str | None, all_patterns: bool
-    ) -> dict[str, Any] | None:
         limit = _page_limit(limit)
         if limit > MAX_STOP_LINES_PAGE:
             raise ValueError("Line pages hold at most 50 routes")
@@ -1835,15 +2291,12 @@ class ReferenceStore:
             # line code before the first '-' of route_desc ("55008-1-0", "55008-2-0").
             owner = {route_id: route_id for route_id in route_ids}
             if all_patterns:
+                siblings = self._sibling_routes(connection)
                 for row in page_routes:
                     line_code = _line_code(row["description"])
                     if line_code is None or row["agency_id"] is None:
                         continue
-                    for (sibling,) in connection.execute(
-                        "SELECT route_id FROM routes INDEXED BY routes_agency_idx "
-                        "WHERE agency_id=? AND description LIKE ? ORDER BY route_id",
-                        (row["agency_id"], line_code + "-%"),
-                    ):
+                    for sibling in siblings.get((row["agency_id"], line_code), ()):
                         if sibling not in owner:
                             owner[sibling] = row["route_id"]
             patterns_by_route: dict[str, list[dict[str, Any]]] = {}
@@ -1855,28 +2308,7 @@ class ReferenceStore:
                     "ORDER BY route_id, pattern_id",
                     pattern_route_ids,
                 ).fetchall()
-                pattern_ids = [row["pattern_id"] for row in pattern_rows]
-                calls: dict[str, list[dict[str, Any]]] = {}
-                for chunk_start in range(0, len(pattern_ids), 500):
-                    chunk = pattern_ids[chunk_start : chunk_start + 500]
-                    for call in connection.execute(
-                        "SELECT ps.pattern_id, ps.sequence, ps.stop_id, s.name, s.latitude, "
-                        "s.longitude, ps.pickup_type, ps.drop_off_type FROM pattern_stops ps "
-                        "JOIN stops s ON s.stop_id=ps.stop_id "
-                        f"WHERE ps.pattern_id IN ({','.join('?' * len(chunk))}) "
-                        "ORDER BY ps.pattern_id, ps.sequence",
-                        chunk,
-                    ):
-                        calls.setdefault(call["pattern_id"], []).append(
-                            {
-                                "stop_id": call["stop_id"],
-                                "name": call["name"],
-                                "latitude": call["latitude"],
-                                "longitude": call["longitude"],
-                                "pickup_type": call["pickup_type"],
-                                "drop_off_type": call["drop_off_type"],
-                            }
-                        )
+                calls = self._pattern_calls(connection, [row["pattern_id"] for row in pattern_rows])
                 members = set(member_ids)
                 for row in pattern_rows:
                     stops = calls.get(row["pattern_id"], [])

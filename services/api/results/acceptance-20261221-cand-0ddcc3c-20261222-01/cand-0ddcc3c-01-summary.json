@@ -1,0 +1,756 @@
+{
+  "schemaVersion": 1,
+  "tool": "services/api/tools/acceptance_run.py",
+  "runId": "pc1",
+  "status": "PASS",
+  "runnerError": null,
+  "startedAt": "2026-12-22T07:10:50+00:00",
+  "finishedAt": "2026-12-22T07:16:41+00:00",
+  "wallSeconds": 351.4,
+  "scope": "live acceptance run; structural/mechanical only: no H3 or H4 approval",
+  "humanH3Approval": false,
+  "humanH4Approval": false,
+  "source": {
+    "commit": "d6fc790dda536d3cca582e4c4e9d1ede943114c8",
+    "branch": "claude/server-perf-optimization-e0738e",
+    "dirtyApiSource": false,
+    "treeOfApiSource": "15632f1f83eaf2bee9c45dd446acd820b6c42200"
+  },
+  "generation": {
+    "dir": "C:\\ot\\generations\\20261221",
+    "generationId": "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2",
+    "scheduleComponentGenerationId": "6bb6d9fd5cff2975348726192ad73d72801f39a064f644ee716d231cecab7b19",
+    "manifestSha256": "0109bacf5b09c2cb44011c1e2b968ae45ae9495b75c82962f2375f4389311ab6",
+    "mode": "real",
+    "coverage": {
+      "from": "2026-12-21T00:00:00+02:00",
+      "until": "2027-01-20T00:00:00+02:00"
+    },
+    "engineDigest": "sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330",
+    "inputs": {
+      "TripIdToDate.zip": "7b82775b90d0e37bfbfe4039c1dc1412381d33f2d4ee609dd2a1777334fa872c",
+      "israel-and-palestine-latest.osm.pbf": "9b0fcbbf44850fc4844047eb6457dc95cdc97145b42bdf9fa5010afa6715faeb",
+      "israel-public-transportation.zip": "ce2322021e30fdc33fa4743d77169e9f8d3b54b1f1d49430add1433a60674dd0"
+    },
+    "artifacts": {
+      "addressAttestation": "e090a175a42fedfae0a9f87c2ad04454a3693ada0fd864c2d64d0947d4d86fd5",
+      "addressCatalog": "920e1f72aaf192fff0b1635ca4f931b36003f040a562cdab2cc137c8b498f678",
+      "config": "521b1cf5e931dd0170abdaf5b805b3f68d53dfc801ece7ed0e1951e6265289a3",
+      "motis": "cddf05a9376c341548107bf76b322c0adb5a7c21f0db5f47808d4dd2680dcbcc",
+      "reference": "b35e5465a07f1e17560cc5eb76094bc828d08d877b4c5dee362e7e815f7357ec",
+      "scheduleComponentManifest": "1979baae37d0b19d07816254330879f47fa1d46b8b04ef7eb75046860831becc"
+    },
+    "addressSearch": true
+  },
+  "images": {
+    "motis": {
+      "reference": "ghcr.io/motis-project/motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330",
+      "present": true,
+      "id": "sha256:76a15c76bcff11c6f0595fed9a170284e49c2d9017c47bf4da6879a0e7452598",
+      "repoDigests": [
+        "ghcr.io/motis-project/motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330"
+      ],
+      "created": "2026-08-12T09:07:42.796145338Z"
+    },
+    "api": {
+      "reference": "ot-acc-api:cand-0ddcc3c",
+      "present": true,
+      "id": "sha256:8336cc528e1b6a0e92b96fb94ae6f305391ce431a3b25ef1535a4fc09bef2cd5",
+      "repoDigests": [],
+      "created": "2026-12-22T07:10:49.493509312Z"
+    },
+    "java": {
+      "reference": "eclipse-temurin:21.0.12.1_1-jre@sha256:628467024d428251da635661936d6180717b1ac1119d41c76d28a03b7293c43c",
+      "present": true,
+      "id": "sha256:a357909fafe361a99d858524d3730be9686b8045d2a8edd7bc1a8eb74db69294",
+      "repoDigests": [
+        "eclipse-temurin@sha256:628467024d428251da635661936d6180717b1ac1119d41c76d28a03b7293c43c"
+      ],
+      "created": "2026-09-25T22:38:04.501987779Z"
+    }
+  },
+  "stack": {
+    "apiUrl": "http://127.0.0.1:8510",
+    "memoryCaps": {
+      "motis": "2g",
+      "photon": "1g",
+      "api": "1g",
+      "verifier": "512m",
+      "photon-init": "64m"
+    },
+    "cpus": "2",
+    "departAtUsedForWalkCapsAndDemo": "2026-12-22T08:00:00+02:00",
+    "memorySamplesBytes": {
+      "ot-acc-pc1-motis": 606496358,
+      "ot-acc-pc1-photon": 382415667,
+      "ot-acc-pc1-api": 232049868
+    },
+    "memorySamplingNote": "docker stats snapshots at step boundaries, not true peaks",
+    "logs": {
+      "motis": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-motis.log",
+      "photon": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-photon.log",
+      "api": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-api.log",
+      "verifier": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-verifier.log",
+      "photon-init": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-photon-init.log"
+    },
+    "finalStates": {
+      "ot-acc-pc1-motis": "running exit=0 oom=false restarts=0",
+      "ot-acc-pc1-photon-init": "exited exit=0 oom=false restarts=0",
+      "ot-acc-pc1-photon": "running exit=0 oom=false restarts=0",
+      "ot-acc-pc1-verifier": "exited exit=0 oom=false restarts=0",
+      "ot-acc-pc1-api": "running exit=0 oom=false restarts=0"
+    },
+    "removed": [
+      "ot-acc-pc1-api",
+      "ot-acc-pc1-verifier",
+      "ot-acc-pc1-photon",
+      "ot-acc-pc1-photon-init",
+      "ot-acc-pc1-motis",
+      "ot-acc-pc1-photon"
+    ],
+    "problems": []
+  },
+  "checks": {
+    "stack": {
+      "status": "PASS",
+      "seconds": 23.7,
+      "finishedAt": "2026-12-22T07:11:17+00:00",
+      "motisHealthExit": 0,
+      "photon": {
+        "jar": "C:\\Users\\nhenr\\.codex\\worktrees\\8007\\OpenTransit\\.runtime\\m4-photon-spike-20260930\\photon-1.3.0.jar",
+        "volume": "ot-acc-pc1-photon"
+      }
+    },
+    "probe": {
+      "status": "PASS",
+      "seconds": 226.2,
+      "finishedAt": "2026-12-22T07:15:03+00:00",
+      "exitCode": 0,
+      "probeStatus": "passed",
+      "failure": null,
+      "cases": 10,
+      "passedJourneys": 10,
+      "failedJourneys": [],
+      "probeCorpusSource": "C:\\Projects\\OpenTransit\\.claude\\worktrees\\server-perf-optimization-e0738e\\services\\api\\tools\\acceptance-probe-corpus.json",
+      "probeCorpusSourceSha256": "8078c6b803d32f70fd950fa123677e71671de169f063e50af693e7c5437df4a3",
+      "probeCorpusUsedSha256": "60316ab496c60d8e598ea4d91d1e4e44eb4a5dd8bd0175a5bf70c3d703c6cd92",
+      "redated": [
+        {
+          "id": "J01",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J04",
+          "from": "2026-09-30T18:30:00+03:00",
+          "probeTime": "2026-12-23T18:30:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J11",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J12",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J15",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J16",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J19",
+          "from": "2026-10-05T08:00:00+03:00",
+          "probeTime": "2026-12-21T08:00:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J21",
+          "from": "2026-10-06T23:40:00+03:00",
+          "probeTime": "2026-12-22T23:40:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J22",
+          "from": "2026-09-30T02:30:00+03:00",
+          "probeTime": "2026-12-23T02:30:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        },
+        {
+          "id": "J23",
+          "from": "2026-09-30T02:30:00+03:00",
+          "probeTime": "2026-12-23T02:30:00+02:00",
+          "rule": "whole weeks, Israel local clock"
+        }
+      ],
+      "structuralOnly": true,
+      "humanH3Approval": false
+    },
+    "api_start": {
+      "status": "PASS",
+      "seconds": 47.8,
+      "finishedAt": "2026-12-22T07:15:51+00:00",
+      "healthzAfterSeconds": 45.2,
+      "firstReadyzOkAfterSeconds": 45.3,
+      "preReadyFailures": [],
+      "preReadyFailureCount": 0,
+      "photonBound": true,
+      "apiImage": "sha256:8336cc528e1b6a0e92b96fb94ae6f305391ce431a3b25ef1535a4fc09bef2cd5",
+      "clientServed": false
+    },
+    "readyz": {
+      "status": "PASS",
+      "seconds": 26.4,
+      "finishedAt": "2026-12-22T07:16:17+00:00",
+      "requests": 50,
+      "ok": 50,
+      "failed": 0,
+      "statuses": [
+        200
+      ],
+      "failureReasons": {},
+      "generationIds": [
+        "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2"
+      ],
+      "maxMs": 77.4,
+      "expected": 50,
+      "motisVerifyFailDuringReadyz": 0
+    },
+    "walk_caps": {
+      "status": "PASS",
+      "seconds": 1.7,
+      "finishedAt": "2026-12-22T07:16:19+00:00",
+      "exitCode": 0,
+      "departAt": "2026-12-22T08:00:00+02:00",
+      "violationCount": 0,
+      "errors": 0,
+      "cases": 8,
+      "statuses": [
+        200
+      ],
+      "stderr": null
+    },
+    "demo": {
+      "status": "PASS",
+      "seconds": 0.8,
+      "finishedAt": "2026-12-22T07:16:20+00:00",
+      "exitCode": 0,
+      "departAt": "2026-12-22T08:00:00+02:00",
+      "generationId": "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2",
+      "outcome": "routes_found",
+      "journeyCount": 3,
+      "journeys": [
+        {
+          "number": 1,
+          "depart": "08:09",
+          "arrive": "09:53",
+          "duration": "1h44m",
+          "transfers": 2,
+          "legs": 7
+        },
+        {
+          "number": 2,
+          "depart": "08:22",
+          "arrive": "10:35",
+          "duration": "2h13m",
+          "transfers": 2,
+          "legs": 7
+        },
+        {
+          "number": 3,
+          "depart": "08:22",
+          "arrive": "10:30",
+          "duration": "2h08m",
+          "transfers": 3,
+          "legs": 9
+        }
+      ],
+      "scheduledLabelled": true,
+      "stderr": null
+    },
+    "h3_review": {
+      "status": "PASS",
+      "seconds": 3.5,
+      "finishedAt": "2026-12-22T07:16:23+00:00",
+      "exitCode": 0,
+      "toolOutput": "generation 97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2: 29 requests, 5 omitted, 0 errors, 0 mixed-generation\n",
+      "generationId": "97c5bbe7a9c5c643a3441d2e8cbbec21cf7b4bf65b644b53e9efabd9bfc753d2",
+      "casesGenerated": 29,
+      "casesErrored": [],
+      "casesNotGenerated": [
+        {
+          "id": "J01-HOL",
+          "reason": "no Israeli holiday date (non-Shabbat) from the holiday table in the usable range 2026-12-21 00:00 .. 2027-01-20 00:00 (Asia/Jerusalem)"
+        },
+        {
+          "id": "J12-HOL",
+          "reason": "no Israeli holiday date (non-Shabbat) from the holiday table in the usable range 2026-12-21 00:00 .. 2027-01-20 00:00 (Asia/Jerusalem)"
+        },
+        {
+          "id": "J01-DST",
+          "reason": "no DST fall-back day in the usable range 2026-12-21 00:00 .. 2027-01-20 00:00 (Asia/Jerusalem)"
+        },
+        {
+          "id": "J22-DST1",
+          "reason": "no repeated-hour instant in the usable range 2026-12-21 00:00 .. 2027-01-20 00:00 (Asia/Jerusalem)"
+        },
+        {
+          "id": "J22-DST2",
+          "reason": "no repeated-hour instant in the usable range 2026-12-21 00:00 .. 2027-01-20 00:00 (Asia/Jerusalem)"
+        }
+      ],
+      "window": [
+        "2026-12-21T00:00:00+02:00",
+        "2027-01-20T00:00:00+02:00"
+      ],
+      "humanH3Approval": false,
+      "stderr": null
+    },
+    "search_cold_start": {
+      "status": "PASS",
+      "seconds": 0.7,
+      "finishedAt": "2026-12-22T07:16:24+00:00",
+      "samples": [
+        {
+          "query": "Jerusalem Central Bus Station",
+          "types": [
+            "stop",
+            "station"
+          ],
+          "status": 200,
+          "ms": 20.2
+        },
+        {
+          "query": "Ben Yehuda Street",
+          "types": [
+            "address"
+          ],
+          "status": 200,
+          "ms": 253.5
+        },
+        {
+          "query": "Ichilov Hospital",
+          "types": [
+            "poi"
+          ],
+          "status": 200,
+          "ms": 8.4
+        },
+        {
+          "query": "Beersheba",
+          "types": [
+            "stop",
+            "station",
+            "poi",
+            "address"
+          ],
+          "status": 200,
+          "ms": 92.5
+        },
+        {
+          "query": "Allenby 10 Tel Aviv",
+          "types": [
+            "stop",
+            "station",
+            "poi",
+            "address"
+          ],
+          "status": 200,
+          "ms": 68.0
+        },
+        {
+          "query": "Haifa Hof HaCarmel",
+          "types": [
+            "stop",
+            "station"
+          ],
+          "status": 200,
+          "ms": 6.0
+        },
+        {
+          "query": "Rothschild Boulevard",
+          "types": [
+            "address"
+          ],
+          "status": 200,
+          "ms": 123.0
+        },
+        {
+          "query": "Azrieli Center",
+          "types": [
+            "stop",
+            "station",
+            "poi",
+            "address"
+          ],
+          "status": 200,
+          "ms": 98.3
+        }
+      ],
+      "requests": 8,
+      "firstMs": 20.2,
+      "maxMs": 253.5,
+      "slowerThanClientTimeout": 0,
+      "nonOk": [],
+      "clean": true,
+      "note": "unscored; requests are in the API log but not in the evaluation"
+    },
+    "search": {
+      "status": "PASS",
+      "seconds": 11.5,
+      "finishedAt": "2026-12-22T07:16:35+00:00",
+      "evaluateExit": 0,
+      "stdout": "captured 183 variants / 732 requests\n",
+      "finalizeExit": 0,
+      "overall": {
+        "top1": 144,
+        "top5": 163,
+        "total": 183
+      },
+      "byCategory": {
+        "address": {
+          "top1": 16,
+          "top5": 16,
+          "total": 22,
+          "unavailable": 0
+        },
+        "misspelling": {
+          "top1": 7,
+          "top5": 9,
+          "total": 10,
+          "unavailable": 0
+        },
+        "near_dependent": {
+          "top1": 4,
+          "top5": 5,
+          "total": 6,
+          "unavailable": 0
+        },
+        "neighborhood": {
+          "top1": 7,
+          "top5": 10,
+          "total": 10,
+          "unavailable": 0
+        },
+        "poi_hospital": {
+          "top1": 4,
+          "top5": 4,
+          "total": 5,
+          "unavailable": 0
+        },
+        "poi_landmark": {
+          "top1": 9,
+          "top5": 11,
+          "total": 12,
+          "unavailable": 0
+        },
+        "poi_mall": {
+          "top1": 3,
+          "top5": 4,
+          "total": 4,
+          "unavailable": 0
+        },
+        "poi_university": {
+          "top1": 7,
+          "top5": 8,
+          "total": 9,
+          "unavailable": 0
+        },
+        "station": {
+          "top1": 20,
+          "top5": 20,
+          "total": 20,
+          "unavailable": 0
+        },
+        "translated_stop": {
+          "top1": 1,
+          "top5": 2,
+          "total": 2,
+          "unavailable": 0
+        },
+        "translit": {
+          "top1": 9,
+          "top5": 9,
+          "total": 9,
+          "unavailable": 0
+        },
+        "venue": {
+          "top1": 57,
+          "top5": 65,
+          "total": 74,
+          "unavailable": 0
+        }
+      },
+      "byLanguage": {
+        "en": {
+          "top1": 83,
+          "top5": 95,
+          "total": 109,
+          "unavailable": 0
+        },
+        "he": {
+          "top1": 61,
+          "top5": 68,
+          "total": 74,
+          "unavailable": 0
+        }
+      },
+      "byCorpus": {
+        "accepted-gtfs-translations": {
+          "top1": 1,
+          "top5": 2,
+          "total": 2,
+          "unavailable": 0
+        },
+        "accepted-osm-addresses": {
+          "top1": 7,
+          "top5": 7,
+          "total": 7,
+          "unavailable": 0
+        },
+        "places-100": {
+          "top1": 79,
+          "top5": 89,
+          "total": 100,
+          "unavailable": 0
+        },
+        "venues-48": {
+          "top1": 38,
+          "top5": 43,
+          "total": 48,
+          "unavailable": 0
+        },
+        "venues-language-variants": {
+          "top1": 19,
+          "top5": 22,
+          "total": 26,
+          "unavailable": 0
+        }
+      },
+      "firstPassOutcomes": {
+        "success": 183
+      },
+      "latencyApiProcess": {
+        "firstPass": {
+          "overall": {
+            "count": 183,
+            "p50Ms": 6.6,
+            "p95Ms": 75.6,
+            "maxMs": 154.8
+          },
+          "byCategory": {
+            "address": {
+              "count": 22,
+              "p50Ms": 24.3,
+              "p95Ms": 143.2,
+              "maxMs": 154.8
+            },
+            "misspelling": {
+              "count": 10,
+              "p50Ms": 40.5,
+              "p95Ms": 96.8,
+              "maxMs": 96.8
+            },
+            "near_dependent": {
+              "count": 6,
+              "p50Ms": 39.2,
+              "p95Ms": 90.6,
+              "maxMs": 90.6
+            },
+            "neighborhood": {
+              "count": 10,
+              "p50Ms": 4.4,
+              "p95Ms": 75.6,
+              "maxMs": 75.6
+            },
+            "poi_hospital": {
+              "count": 5,
+              "p50Ms": 4.4,
+              "p95Ms": 14.0,
+              "maxMs": 14.0
+            },
+            "poi_landmark": {
+              "count": 12,
+              "p50Ms": 3.8,
+              "p95Ms": 69.9,
+              "maxMs": 69.9
+            },
+            "poi_mall": {
+              "count": 4,
+              "p50Ms": 3.6,
+              "p95Ms": 31.8,
+              "maxMs": 31.8
+            },
+            "poi_university": {
+              "count": 9,
+              "p50Ms": 6.0,
+              "p95Ms": 61.8,
+              "maxMs": 61.8
+            },
+            "station": {
+              "count": 20,
+              "p50Ms": 2.8,
+              "p95Ms": 5.2,
+              "maxMs": 22.5
+            },
+            "translated_stop": {
+              "count": 2,
+              "p50Ms": 2.5,
+              "p95Ms": 4.7,
+              "maxMs": 4.7
+            },
+            "translit": {
+              "count": 9,
+              "p50Ms": 24.9,
+              "p95Ms": 64.9,
+              "maxMs": 64.9
+            },
+            "venue": {
+              "count": 74,
+              "p50Ms": 5.0,
+              "p95Ms": 58.1,
+              "maxMs": 90.9
+            }
+          }
+        },
+        "allRequests": {
+          "overall": {
+            "count": 732,
+            "p50Ms": 1.6,
+            "p95Ms": 31.8,
+            "maxMs": 154.8
+          },
+          "byCategory": {
+            "address": {
+              "count": 88,
+              "p50Ms": 1.2,
+              "p95Ms": 51.2,
+              "maxMs": 154.8
+            },
+            "misspelling": {
+              "count": 40,
+              "p50Ms": 2.7,
+              "p95Ms": 55.4,
+              "maxMs": 96.8
+            },
+            "near_dependent": {
+              "count": 24,
+              "p50Ms": 3.7,
+              "p95Ms": 82.1,
+              "maxMs": 90.6
+            },
+            "neighborhood": {
+              "count": 40,
+              "p50Ms": 1.4,
+              "p95Ms": 9.5,
+              "maxMs": 75.6
+            },
+            "poi_hospital": {
+              "count": 20,
+              "p50Ms": 1.7,
+              "p95Ms": 10.7,
+              "maxMs": 14.0
+            },
+            "poi_landmark": {
+              "count": 48,
+              "p50Ms": 1.5,
+              "p95Ms": 6.6,
+              "maxMs": 69.9
+            },
+            "poi_mall": {
+              "count": 16,
+              "p50Ms": 1.3,
+              "p95Ms": 31.8,
+              "maxMs": 31.8
+            },
+            "poi_university": {
+              "count": 36,
+              "p50Ms": 1.4,
+              "p95Ms": 15.9,
+              "maxMs": 61.8
+            },
+            "station": {
+              "count": 80,
+              "p50Ms": 1.6,
+              "p95Ms": 4.1,
+              "maxMs": 22.5
+            },
+            "translated_stop": {
+              "count": 8,
+              "p50Ms": 1.3,
+              "p95Ms": 4.7,
+              "maxMs": 4.7
+            },
+            "translit": {
+              "count": 36,
+              "p50Ms": 2.8,
+              "p95Ms": 44.6,
+              "maxMs": 64.9
+            },
+            "venue": {
+              "count": 296,
+              "p50Ms": 1.5,
+              "p95Ms": 15.7,
+              "maxMs": 90.9
+            }
+          }
+        }
+      },
+      "logCorrelation": {
+        "verified": true,
+        "requestCount": 732,
+        "matchedCount": 732,
+        "unmatchedCount": 0
+      },
+      "targets": {
+        "basis": "mechanical thresholds from PROJECT_STATUS; not an H4 approval",
+        "addressTop1Rate": 0.7272727272727273,
+        "addressTop1Meets80Percent": false,
+        "firstPassP95Meets40Ms": false,
+        "allRequestsP95Meets40Ms": true
+      },
+      "humanH4Approval": false,
+      "firstPassFailures": 0,
+      "warmedUp": true
+    },
+    "motis_verify_fail": {
+      "status": "PASS",
+      "seconds": 0.2,
+      "finishedAt": "2026-12-22T07:16:36+00:00",
+      "count": 0
+    }
+  },
+  "files": {
+    "probe_queries": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-probe-queries.json",
+    "probe": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-probe.json",
+    "readyz": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-readyz.json",
+    "walk_caps": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-walk-caps.json",
+    "demo": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-demo.txt",
+    "h3_raw": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-h3-review-raw.json",
+    "h3_sheet": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-h3-review.md",
+    "source_hashes": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-source-hashes.json",
+    "runtime": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-runtime.json",
+    "search_raw": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-search-raw.json",
+    "h4_sheet": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-h4-review.md",
+    "search_api_log": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-search-api-container.log",
+    "search": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-search.json",
+    "log_motis": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-motis.log",
+    "log_photon": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-photon.log",
+    "log_api": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-api.log",
+    "log_verifier": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-verifier.log",
+    "log_photon-init": "C:\\ot\\perf\\acceptance\\cand-0ddcc3c-01-photon-init.log"
+  }
+}

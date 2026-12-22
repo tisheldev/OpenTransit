@@ -1,0 +1,922 @@
+{
+  "description": "Fault scenarios for engine_proxy.py fault-suite. Each scenario: rules for the MOTIS and Photon proxies (see the module docstring), a fixed request list in golden.py's format, recorded sequentially after the proxies' counters are reset; 'fresh' restarts the API first. Request dates are unique per scenario so no answer can come from a cache filled by an earlier scenario.",
+  "scenarios": [
+    {
+      "name": "control",
+      "note": "No faults: the unfaulted answers of the request shapes used below.",
+      "motis": [],
+      "photon": [],
+      "requests": [
+        {
+          "id": "control-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-16T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "control-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-16T10:30:00+02:00"
+          }
+        },
+        {
+          "id": "control-dep-13103",
+          "path": "/v1/stops/mot%3Astop%3A13103/departures",
+          "query": {
+            "from": "2026-11-22T18:00:00+02:00",
+            "horizonMinutes": "20",
+            "limit": "5"
+          }
+        },
+        {
+          "id": "control-nearby",
+          "path": "/v1/departures/nearby",
+          "query": {
+            "near": "32.0836,34.7981",
+            "from": "2026-11-26T08:00:00+02:00",
+            "stops": "4",
+            "perStop": "2",
+            "horizonMinutes": "30"
+          }
+        },
+        {
+          "id": "control-pinned",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.073,
+              "longitude": 34.7745
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.093287,
+              "longitude": 34.776572
+            },
+            "departAt": "2026-11-30T07:30:00+02:00",
+            "pinnedTrip": {
+              "tripRef": "20261130_07:15_mot60day_4086129_161126",
+              "boardStopId": "mot:stop:13583",
+              "alightStopId": "mot:stop:13688"
+            }
+          }
+        },
+        {
+          "id": "control-places",
+          "path": "/v1/places",
+          "query": {
+            "q": "Ben Yehuda 30",
+            "lang": "en",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-delay-1000",
+      "note": "Every MOTIS plan answer held 1000 ms after the call arrived (httpx phase timeout 1.2 s, request deadline 1.5 s).",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "delay",
+          "delayMs": 1000
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pd1000-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-17T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "pd1000-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-17T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-delay-1300",
+      "note": "Every MOTIS plan answer held 1300 ms after the call arrived (httpx phase timeout 1.2 s, request deadline 1.5 s).",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "delay",
+          "delayMs": 1300
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pd1300-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-18T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "pd1300-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-18T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-delay-1600",
+      "note": "Every MOTIS plan answer held 1600 ms after the call arrived (httpx phase timeout 1.2 s, request deadline 1.5 s).",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "delay",
+          "delayMs": 1600
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pd1600-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-19T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "pd1600-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-19T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-500",
+      "note": "Every plan call answers 500.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "status",
+          "status": 500,
+          "body": "internal error"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "p500-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-20T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "p500-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-20T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-404",
+      "note": "Every plan call answers 404 with a small JSON body.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "status",
+          "status": 404,
+          "body": "{\"error\":\"not found\"}",
+          "contentType": "application/json"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "p404-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-23T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "p404-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-23T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-malformed",
+      "note": "Every plan call answers 200 application/json that is not JSON.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "malformed"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pmal-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-24T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "pmal-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-24T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-truncated",
+      "note": "Every plan call: the real answer with its full Content-Length, half the body, then close.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "truncate"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "ptrunc-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-25T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "ptrunc-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-25T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-reset",
+      "note": "Every plan call: TCP reset, no response.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "action": "reset"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "preset-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-26T08:00:00+02:00"
+          }
+        },
+        {
+          "id": "preset-stop-jlm",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "stop",
+              "stopId": "mot:stop:13583"
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 31.7812,
+              "longitude": 35.219
+            },
+            "departAt": "2026-11-26T10:30:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "plan-500-first-only",
+      "note": "Only the first plan call fails; golden's gzip copy of the same request then succeeds (no failure is cached).",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "index": 0,
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "p500once-coord",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.0757,
+              "longitude": 34.7748
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.0836,
+              "longitude": 34.7981
+            },
+            "departAt": "2026-11-27T08:00:00+02:00"
+          }
+        }
+      ]
+    },
+    {
+      "name": "stoptimes-parent-slow-child-fails",
+      "note": "Station 41639 is scanned as itself then its platforms: its own stoptimes held 700 ms, the first platform (41669) answers 500.",
+      "motis": [
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_41639&",
+          "action": "delay",
+          "delayMs": 700
+        },
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_41669&",
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "stp-slow-fail",
+          "path": "/v1/stops/mot%3Astop%3A41639/departures",
+          "query": {
+            "from": "2026-11-23T09:00:00+02:00",
+            "horizonMinutes": "30",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "stoptimes-parent-fails-child-slow",
+      "note": "The reverse: the station's own stoptimes answer 500, its first platform would be held 700 ms.",
+      "motis": [
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_41639&",
+          "action": "status",
+          "status": 500
+        },
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_41669&",
+          "action": "delay",
+          "delayMs": 700
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "stp-fail-slow",
+          "path": "/v1/stops/mot%3Astop%3A41639/departures",
+          "query": {
+            "from": "2026-11-24T09:00:00+02:00",
+            "horizonMinutes": "30",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "departures-trip-fails-at-0",
+      "note": "Board of stop 13103 (3+ trip lookups): trip lookup number 0 since the reset answers 500. Each variant uses its own service date, so its dated trips are not in the API's trip cache from earlier scenarios.",
+      "motis": [
+        {
+          "path": "/api/v6/trip",
+          "index": 0,
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "trip0-13103",
+          "path": "/v1/stops/mot%3Astop%3A13103/departures",
+          "query": {
+            "from": "2026-11-23T18:00:00+02:00",
+            "horizonMinutes": "20",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "departures-trip-fails-at-1",
+      "note": "Board of stop 13103 (3+ trip lookups): trip lookup number 1 since the reset answers 500. Each variant uses its own service date, so its dated trips are not in the API's trip cache from earlier scenarios.",
+      "motis": [
+        {
+          "path": "/api/v6/trip",
+          "index": 1,
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "trip1-13103",
+          "path": "/v1/stops/mot%3Astop%3A13103/departures",
+          "query": {
+            "from": "2026-11-24T18:00:00+02:00",
+            "horizonMinutes": "20",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "departures-trip-fails-at-2",
+      "note": "Board of stop 13103 (3+ trip lookups): trip lookup number 2 since the reset answers 500. Each variant uses its own service date, so its dated trips are not in the API's trip cache from earlier scenarios.",
+      "motis": [
+        {
+          "path": "/api/v6/trip",
+          "index": 2,
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "trip2-13103",
+          "path": "/v1/stops/mot%3Astop%3A13103/departures",
+          "query": {
+            "from": "2026-11-25T18:00:00+02:00",
+            "horizonMinutes": "20",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "nearby-mixed-pin-failures",
+      "note": "Four nearby stops; per stop (matched by stopId, since pins are read concurrently): 37358 answers 500, 43264 resets, 14537 is malformed, 42877 passes.",
+      "motis": [
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_37358&",
+          "action": "status",
+          "status": 500
+        },
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_43264&",
+          "action": "reset"
+        },
+        {
+          "path": "/api/v6/stoptimes",
+          "query": "stopId=mot60day_14537&",
+          "action": "malformed"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "nearby-mixed",
+          "path": "/v1/departures/nearby",
+          "query": {
+            "near": "32.0836,34.7981",
+            "from": "2026-11-27T08:00:00+02:00",
+            "stops": "4",
+            "perStop": "2",
+            "horizonMinutes": "30"
+          }
+        }
+      ]
+    },
+    {
+      "name": "nearby-all-pins-fail",
+      "note": "Every stoptimes call answers 500: no stop could be read.",
+      "motis": [
+        {
+          "path": "/api/v6/stoptimes",
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "nearby-allfail",
+          "path": "/v1/departures/nearby",
+          "query": {
+            "near": "32.0836,34.7981",
+            "from": "2026-11-30T08:00:00+02:00",
+            "stops": "4",
+            "perStop": "2",
+            "horizonMinutes": "30"
+          }
+        }
+      ]
+    },
+    {
+      "name": "pinned-walk-fails",
+      "note": "Pinned journey: the trip lookup succeeds, the walk to the board stop (plan with empty transitModes) answers 500.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "query": "transitModes=&",
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pinned-walk500",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.073,
+              "longitude": 34.7745
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.093287,
+              "longitude": 34.776572
+            },
+            "departAt": "2026-12-01T07:30:00+02:00",
+            "pinnedTrip": {
+              "tripRef": "20261201_07:15_mot60day_4086129_161126",
+              "boardStopId": "mot:stop:13583",
+              "alightStopId": "mot:stop:13688"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "pinned-walk-reset",
+      "note": "Pinned journey: the trip lookup succeeds, the walk call is reset.",
+      "motis": [
+        {
+          "path": "/api/v6/plan",
+          "query": "transitModes=&",
+          "action": "reset"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "pinned-walkreset",
+          "method": "POST",
+          "path": "/v1/journeys",
+          "json": {
+            "from": {
+              "kind": "coordinate",
+              "latitude": 32.073,
+              "longitude": 34.7745
+            },
+            "to": {
+              "kind": "coordinate",
+              "latitude": 32.093287,
+              "longitude": 34.776572
+            },
+            "departAt": "2026-12-02T07:30:00+02:00",
+            "pinnedTrip": {
+              "tripRef": "20261202_07:15_mot60day_4086129_161126",
+              "boardStopId": "mot:stop:13583",
+              "alightStopId": "mot:stop:13688"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "trip-detail-engine-404",
+      "note": "Trip detail: MOTIS answers 404 for the trip.",
+      "motis": [
+        {
+          "path": "/api/v6/trip",
+          "action": "status",
+          "status": 404,
+          "body": "{}",
+          "contentType": "application/json"
+        }
+      ],
+      "photon": [],
+      "requests": [
+        {
+          "id": "tripdetail-404",
+          "path": "/v1/trips/20261203_07%3A15_mot60day_4086129_161126"
+        }
+      ]
+    },
+    {
+      "name": "photon-down-after-cached-hit",
+      "note": "Fresh API (empty geocoder caches). Photon answers its first call, then every call resets. Order: miss (cached), hit, hit again, uncached miss (fails, cache wiped), the first query again (now a miss, fails).",
+      "fresh": true,
+      "motis": [],
+      "photon": [
+        {
+          "path": "/api",
+          "index": [
+            1,
+            null
+          ],
+          "action": "reset"
+        }
+      ],
+      "requests": [
+        {
+          "id": "ph-q1-first",
+          "path": "/v1/places",
+          "query": {
+            "q": "Dizengoff 50",
+            "lang": "en",
+            "limit": "5"
+          }
+        },
+        {
+          "id": "ph-q1-hit",
+          "path": "/v1/places",
+          "query": {
+            "q": "Dizengoff 50",
+            "lang": "en",
+            "limit": "5"
+          }
+        },
+        {
+          "id": "ph-q2-miss",
+          "path": "/v1/places",
+          "query": {
+            "q": "Rothschild 10",
+            "lang": "en",
+            "limit": "5"
+          }
+        },
+        {
+          "id": "ph-q1-after-wipe",
+          "path": "/v1/places",
+          "query": {
+            "q": "Dizengoff 50",
+            "lang": "en",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "photon-delay-1600",
+      "note": "Every Photon answer held 1.6 s (Photon timeout 1.5 s).",
+      "motis": [],
+      "photon": [
+        {
+          "path": "/api",
+          "action": "delay",
+          "delayMs": 1600
+        }
+      ],
+      "requests": [
+        {
+          "id": "ph-delay",
+          "path": "/v1/places",
+          "query": {
+            "q": "Allenby 20",
+            "lang": "en",
+            "limit": "5"
+          }
+        },
+        {
+          "id": "ph-delay-he",
+          "path": "/v1/places",
+          "query": {
+            "q": "אלנבי 20",
+            "lang": "he",
+            "limit": "5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "photon-500",
+      "note": "Every Photon call answers 500.",
+      "motis": [],
+      "photon": [
+        {
+          "path": "/api",
+          "action": "status",
+          "status": 500
+        }
+      ],
+      "requests": [
+        {
+          "id": "ph-500",
+          "path": "/v1/places",
+          "query": {
+            "q": "Ibn Gabirol 30",
+            "lang": "en",
+            "limit": "5"
+          }
+        }
+      ]
+    }
+  ]
+}

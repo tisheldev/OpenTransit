@@ -9,13 +9,20 @@ from opentransit.api.schemas import Coverage, Metadata, Problem
 
 
 def problem(request: Request, status: int, code: str, detail: str, errors=None) -> JSONResponse:
+    return problem_response(request.state.request_id, status, code, detail, errors)
+
+
+def problem_response(
+    request_id: str, status: int, code: str, detail: str, errors=None
+) -> JSONResponse:
+    """The problem document for a request known only by its id (the middleware's case)."""
     payload = Problem(
         type=f"urn:opentransit:problem:{code.lower().replace('_', '-')}",
         title=code.replace("_", " ").capitalize(),
         status=status,
         code=code,
         detail=detail,
-        requestId=request.state.request_id,
+        requestId=request_id,
         errors=errors,
     )
     return JSONResponse(

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "kind": "ot-perf-official-summary",
+  "recordedAt": "2026-12-22",
+  "scope": "Local Docker on a desktop machine (Docker Desktop, cgroup v1), API pinned to one CPU with a 512 MiB limit. NOT a Fargate measurement. Simulated clock fixed at 2026-11-15T10:00:00+02:00. Request mix 'session' is an assumption read from the client code, not measured traffic. Rate limiter off. Engines at the previous limits (MOTIS 1280 MiB, Photon 768 MiB, heap 512 MiB), not the new deploy-draft limits.",
+  "command": "tools/load/perf_run.py --label base --tree <export of c925b2a> --label-b cand --tree-b <export of c5c518d> --corpus <corpus v2> --cpu 2 --gen-cpus 4-5 --reps 5 --overload-reps 5 --mixes session --phases golden,service,ladder,classes,soak,overload,memory-sweep",
+  "session": "20261222T102557Z",
+  "trees": {"base": "c925b2a53c15d0d76c6a42f594dcf6f3cfcf8780", "cand": "c5c518d1390b57336f2992875aae509d03e512f5"},
+  "harnessCommit": "19037156e9c8f0baecbb506b4dd09c4b26fabf2f",
+  "corpus": {"name": "v2", "manifestSha256": "6561b89ddb644a6d406b0f1aa70c10ed56d9d952ac64a8406bdb982203bf85b3", "poolScale": 0.5},
+  "files": {
+    "base": "base-20261222T102557Z.json",
+    "cand": "cand-20261222T102557Z.json",
+    "comparison": "compare.txt (tools/load/perf_compare.py base cand)",
+    "goldenDiff": "golden-diff.json (tools/load/golden.py diff of the two recordings)",
+    "notInGit": "the two golden recordings (162 MB each) and the killed baseline API logs, in C:/ot/perf/harness/evidence/"
+  },
+  "goldenRecordingsSha256": {
+    "base": "8119edc362fdf063c48b2179773b4a7d4f50fefc2f36f8ba0196090b2d846d69",
+    "cand": "ea9ca815b6f4dfc4da3a723846e6a154a36e6036e7969e97276e86d14946a36d"
+  },
+  "identity": {"responsesCompared": 6196, "differences": 0},
+  "slo": "p95 <= 400 ms for journeys, nearby, departures and hubs, p95 <= 100 ms for the rest, error rate <= 0.5%, achieved >= 97% of offered",
+  "sessionMixOneCpu": {
+    "maxSustainableRps": {"baseByRepetition": [1.834, 1.682, 4.757, 2.594, 3.364], "candByRepetition": [31.434, 29.88, 33.068, 33.068, 31.434], "baseMedian": 2.594, "candMedian": 31.434, "ratio": 12.75, "pairsAgree": 5, "replayedShare": 0.0},
+    "highestRateStayingInService": {"base": 8.0, "cand": 40.5},
+    "cpuMsPerRequestAtMax": {"task": [59.306, 20.321], "api": [49.524, 14.522], "motis": [9.958, 5.435], "photon": [1.461, 0.45]}
+  },
+  "serviceUniqueMedians": {
+    "note": "one request at a time, requests not seen before by the process; [base, cand]; five repetitions, all pairs agree",
+    "apiCpuMsPerRequest": {"departures": [146.35, 43.968], "nearby": [90.393, 28.624], "stopLines": [32.297, 6.966], "places": [18.728, 6.521], "journeys": [12.076, 7.84], "trips": [9.742, 5.653], "stopsBbox": [5.807, 1.966], "hubs": [580.018, 58.019]},
+    "p50Ms": {"departures": [116.729, 34.079], "nearby": [88.855, 31.986], "stopLines": [21.973, 5.448], "places": [23.803, 16.731], "journeys": [24.783, 20.698], "hubs": [628.442, 34.854]},
+    "p95Ms": {"departures": [493.055, 168.717], "nearby": [263.657, 85.472], "stopLines": [88.107, 15.928], "places": [88.442, 75.304], "journeys": [73.335, 60.809], "hubs": [1283.63, 246.727]},
+    "hubsAnswered200Share": [0.96, 1.0]
+  },
+  "memoryApi512MiB": {
+    "anonPeakMiB": [491.0, 363.6],
+    "oomKills": [2, 0],
+    "baseKills": ["class/places ladder at 10 rps, after 1,002 s alive and 17,385 requests", "memory sweep, after 145 of 400 hub lines pages"],
+    "memorySweep400HubPages": {"base": "145 answered, then killed", "cand": "400 answered, anon 228 -> 254 MiB"}
+  },
+  "apiReadySecondsWarmEngines": {"base": 43.0, "cand": 22.0},
+  "overload150PercentOfOwnMax": {
+    "base": "offered 2.5-7.1 rps, error rate 0-0.4%",
+    "cand": "offered 44.8-49.6 rps, error rate 0.7-2.1% (503 and 504), readyz never failed, first journey 200 within 0.16 s after the load ended",
+    "wedges": [0, 0]
+  },
+  "limits": [
+    "Per-class ladders ran once and several replayed requests the process had already seen (see compare.txt notes): upper bounds, not paired results.",
+    "Soaks were three minutes each and replayed up to 70% of requests.",
+    "Baseline maximum sustainable rate spreads from 1.7 to 4.8 rps between repetitions; the pairwise gain is between 7 and 18 times.",
+    "The users figures in compare.txt are a model, not a measurement."
+  ]
+}

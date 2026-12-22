@@ -1,0 +1,20 @@
+{
+ "name": "session",
+ "provenance": "Client-derived endpoint mix (coordinator's research agent, read from apps/web). ASSUMPTIONS about how sessions use the client, not measured traffic.",
+ "shares": "reference reads 38.6% (about 65% of them map paging GET /v1/stops?bbox, the rest stop detail, stop lines, line search/detail, route patterns); nearby departures 16.2%; stop departures 13.3%; journeys 13.0% (70% results:1 next-ride requests, 30% results:3 plans); trips 6.8%; places typeahead 6.2%; status 5.9%",
+ "classes": {
+  "stops_bbox": {"weight": 25.1, "pool": "pools/stops_bbox.jsonl"},
+  "stop": {"weight": 5.0, "pool": "pools/stop.jsonl"},
+  "stop_lines": {"weight": 3.5, "pool": "pools/stop_lines.jsonl"},
+  "lines": {"weight": 2.5, "pool": "pools/lines.jsonl"},
+  "line": {"weight": 1.25, "pool": "pools/line.jsonl"},
+  "route_patterns": {"weight": 1.25, "pool": "pools/route_patterns.jsonl"},
+  "nearby": {"weight": 16.2, "pool": "pools/nearby.jsonl"},
+  "departures": {"weight": 13.3, "pool": "pools/departures.jsonl"},
+  "journeys_next_ride": {"weight": 9.1, "pool": "pools/journeys.jsonl", "where": {"results": [1]}},
+  "journeys_plan": {"weight": 3.9, "pool": "pools/journeys.jsonl", "where": {"results": [3]}},
+  "trips": {"weight": 6.8, "pool": "pools/trips.jsonl"},
+  "places": {"weight": 6.2, "pool": "pools/places.jsonl"},
+  "status": {"weight": 5.9, "pool": "pools/status.jsonl"}
+ }
+}

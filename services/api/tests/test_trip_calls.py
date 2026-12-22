@@ -1,6 +1,6 @@
 """Pure tests for lossless trip-call projection and dated engine parity."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
 
@@ -290,3 +290,42 @@ def test_reconciliation_rejects_expected_clock_not_bound_to_projected_seconds():
             expected_service_date=SERVICE_DATE,
             expected_utc_events=wrong,
         )
+
+
+def test_reconciliation_with_the_callers_projection_equals_computing_it():
+    source, engine, expected = _reconcilable_profile()
+    arguments = {
+        "expected_engine_trip_id": engine.engine_trip_id,
+        "expected_service_date": SERVICE_DATE,
+        "expected_utc_events": expected,
+    }
+    computed = reconcile_profile(source, engine, **arguments)
+    assert reconcile_profile(source, engine, **arguments, projection=project_profile(source)) == (
+        computed
+    )
+    # A projection of another profile object is refused, even an equal one.
+    other, _, _ = _reconcilable_profile()
+    assert other == source and other is not source
+    with pytest.raises(ReconciliationError, match="different source profile"):
+        reconcile_profile(source, engine, **arguments, projection=project_profile(other))
+
+
+def test_reconciliation_accepts_utc_clocks_in_any_zero_offset_form():
+    source, engine, expected = _reconcilable_profile()
+    zero = timezone(timedelta(0), "zero")
+    shifted = tuple(
+        ExpectedUtcEvent(
+            e.sequence, e.ordinal, e.kind, e.effective_seconds, e.at_utc.astimezone(zero)
+        )
+        for e in expected
+    )
+    arguments = {
+        "expected_engine_trip_id": engine.engine_trip_id,
+        "expected_service_date": SERVICE_DATE,
+    }
+    assert reconcile_profile(source, engine, **arguments, expected_utc_events=shifted) == (
+        reconcile_profile(source, engine, **arguments, expected_utc_events=expected)
+    )
+    with pytest.raises(ReconciliationError):
+        naive = ExpectedUtcEvent(9, 1, "arrival", 29100, datetime(2026, 9, 30, 5, 5))
+        reconcile_profile(source, engine, **arguments, expected_utc_events=(expected[0], naive))

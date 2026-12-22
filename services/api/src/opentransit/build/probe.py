@@ -186,12 +186,18 @@ async def probe_generation(
     report_path: Path | None = None,
     source_check: Path | None = None,
     source_check_record: str | None = None,
+    engine_wait_seconds: float = 0,
 ) -> dict:
     """Probe an already-running candidate engine and exclusively write its report.
 
     ``source_check`` (a file) or ``source_check_record`` (its JSON text, written exclusively to
     ``source-check.json`` beside the report) renews an unchanged generation's freshness with a
     later successful same-hash paired check, exactly as the API does at startup.
+
+    ``engine_wait_seconds`` lets the probe start while the engine is still loading: the
+    artifact and reference verification run first, then the journeys wait up to that long
+    for the engine to accept connections (MOTIS listens only once its data is loaded).
+    The journeys, their deadlines and the verdict are unchanged.
     """
     if source_check is not None and source_check_record is not None:
         raise ValueError("Pass a source-check file or an inline record, not both")
@@ -260,18 +266,23 @@ async def probe_generation(
         if not isinstance(component_id, str) or not component_id:
             raise ValueError("A composed generation must identify its schedule component")
         # The reference digest was just compared with the manifest; an attested build-time
-        # integrity check of those bytes replaces the repeated full check.
+        # integrity check of those bytes replaces the repeated full check. The content
+        # identity check runs in full here; its record lets the API, which hashes the same
+        # bytes again, skip repeating it (``ReferenceStore``). Nothing is queried here, so
+        # no serving index is built.
         reference = ReferenceStore(
             generation_dir / "reference.sqlite",
             component_id,
             cursor_generation_id=generation.id,
             integrity_attested_sha256=attested_integrity_sha256(manifest["artifacts"]["reference"]),
             digests=digests,
+            serving=False,
         )
         if reference.metadata.counts != manifest["artifacts"]["reference"]["counts"]:
             raise ValueError("Reference counts differ from the manifest")
         report.update(verified)
         report["referenceCounts"] = reference.metadata.counts
+        report["referenceContentCheck"] = reference.content_check
         if not 0 <= count_drop_limit <= 1:
             raise ValueError("count_drop_limit must be between zero and one")
         if active_dir is not None:
@@ -287,6 +298,8 @@ async def probe_generation(
             if guard["blockedCounts"] and not allow_count_drop:
                 raise ValueError("Candidate reference count drop exceeds the configured threshold")
 
+        if engine_wait_seconds:
+            await _wait_until_listening(origin, transport, engine_wait_seconds)
         cases, corpus_sha256 = _journeys(queries)
         report["journeyIds"] = [case["id"] for case in cases]
         report["caseCount"] = len(cases)
@@ -346,6 +359,27 @@ async def probe_generation(
         report["failure"] = f"{type(exc).__name__}: {exc}"
     _write_probe_report(report_path, report)
     return report
+
+
+async def _wait_until_listening(origin: str, transport, seconds: float) -> None:
+    """Return once the engine answers any HTTP request; refuse after ``seconds``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    async with httpx.AsyncClient(
+        base_url=origin,
+        transport=transport,
+        timeout=httpx.Timeout(2.0),
+        trust_env=False,
+        follow_redirects=False,
+    ) as client:
+        while True:
+            try:
+                await client.get("/")
+                return
+            except httpx.TransportError:
+                if loop.time() >= deadline:
+                    raise ValueError("Engine did not accept connections within the wait") from None
+            await asyncio.sleep(1)
 
 
 def _write_exclusive(path: Path, text: str) -> None:

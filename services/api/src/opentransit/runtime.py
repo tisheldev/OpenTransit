@@ -77,6 +77,28 @@ def apply_source_check(
     return replace(generation, source_checked_at=source_checked, source_check_recorded=True)
 
 
+def _probe_verifies(
+    probe: dict, manifest: dict, generation: Generation, component_generation_id: str, motis
+) -> bool:
+    """Whether a probe report passed for exactly this generation, served by this engine."""
+    artifacts = manifest["artifacts"]
+    return (
+        probe.get("status") == "passed"
+        # A composite probe records both identities: the public generation ID
+        # and the schedule component whose graph/reference it verified.
+        and probe.get("generationId") == generation.id
+        and (
+            "scheduleComponentGenerationId" not in manifest
+            or probe.get("scheduleComponentGenerationId") == component_generation_id
+        )
+        and probe.get("engineDigest") == generation.engine_digest
+        and probe.get("engineOrigin", "").rstrip("/") == str(motis.client.base_url).rstrip("/")
+        and probe.get("graphTreeSha256") == artifacts["motis"]["sha256"]
+        and probe.get("configSha256") == artifacts["config"]["sha256"]
+        and probe.get("referenceSha256") == artifacts["reference"]["sha256"]
+    )
+
+
 def capture_snapshot(app_state) -> RuntimeSnapshot | None:
     """Capture one complete runtime generation for a request before its first await."""
     manager = getattr(app_state, "snapshot_manager", None)
@@ -128,6 +150,18 @@ class RuntimeSnapshot:
                 address_metadata = verified_artifacts
         if source_check_path is not None:
             generation = apply_source_check(generation, manifest, source_check_path)
+        # A probe report that verifies this generation for this engine also carries the
+        # verifier's content check of the reference bytes; read early only to pass that
+        # on. Unreadable or unbound reports attest nothing, and the authoritative read
+        # below keeps its errors.
+        content_attestation = None
+        if managed and probe_path is not None:
+            try:
+                early = json.loads(Path(probe_path).read_text(encoding="utf-8"))
+                if _probe_verifies(early, manifest, generation, component_generation_id, motis):
+                    content_attestation = early.get("referenceContentCheck")
+            except OSError, ValueError, AttributeError, TypeError, KeyError:
+                content_attestation = None
         reference_info = manifest.get("artifacts", {}).get("reference")
         reference = None
         if reference_info is not None:
@@ -136,13 +170,15 @@ class RuntimeSnapshot:
                 raise ValueError("Reference artifact checksum differs from the manifest")
             # The digest above was compared with the manifest in this load; when the manifest
             # also attests a build-time integrity check of those bytes, the repeated check is
-            # skipped. Unattested (older) generations still get the full check.
+            # skipped. Unattested (older) generations still get the full check. Likewise the
+            # content identity check, when the bound probe attests it for this digest.
             reference = ReferenceStore(
                 path,
                 component_generation_id,
                 cursor_generation_id=generation.id,
                 integrity_attested_sha256=attested_integrity_sha256(reference_info),
                 digests=digests,
+                content_attestation=content_attestation,
             )
             if (
                 reference.metadata.source_sha256
@@ -152,22 +188,8 @@ class RuntimeSnapshot:
         routing_verified = not managed
         if managed and probe_path is not None:
             probe = json.loads(probe_path.read_text(encoding="utf-8"))
-            artifacts = manifest["artifacts"]
-            routing_verified = (
-                probe.get("status") == "passed"
-                # A composite probe records both identities: the public generation ID
-                # and the schedule component whose graph/reference it verified.
-                and probe.get("generationId") == generation.id
-                and (
-                    "scheduleComponentGenerationId" not in manifest
-                    or probe.get("scheduleComponentGenerationId") == component_generation_id
-                )
-                and probe.get("engineDigest") == generation.engine_digest
-                and probe.get("engineOrigin", "").rstrip("/")
-                == str(motis.client.base_url).rstrip("/")
-                and probe.get("graphTreeSha256") == artifacts["motis"]["sha256"]
-                and probe.get("configSha256") == artifacts["config"]["sha256"]
-                and probe.get("referenceSha256") == artifacts["reference"]["sha256"]
+            routing_verified = _probe_verifies(
+                probe, manifest, generation, component_generation_id, motis
             )
         address_provider_required = address_provider_required or address_metadata is not None
         if address_provider_required and address_provider is None:
