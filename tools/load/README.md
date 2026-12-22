@@ -43,17 +43,20 @@ $PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out
 # the stop-screen board at the 100 busiest stops as a class of its own (no API needed)
 $PY tools/load/corpus.py hubs --generation $G --out $C/pools-hubs/hubs.jsonl
 
-# baseline alone, all phases, three repetitions
-$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
-    --corpus $C --out $E --cpu 2 --gen-cpus 3-4
+# a source is a tree: a checkout, or the image inputs of a commit exported once
+B=C:/ot/perf/harness/trees/c925b2a     # baseline
+$PY tools/load/perf_stack.py export --commit c925b2a --out $B
 
-# baseline against a candidate, interleaved on the same warm engines
-$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
-    --label-b cand --src-b <candidate>/services/api/src --corpus $C --out $E --cpu 2
+# baseline alone, all phases, three repetitions
+$PY tools/load/perf_run.py --label base --tree $B --corpus $C --out $E --cpu 2 --gen-cpus 3-4
+
+# baseline against a candidate (this checkout), interleaved on the same warm engines
+$PY tools/load/perf_run.py --label base --tree $B --label-b cand --tree-b . \
+    --corpus $C --out $E --cpu 2 --gen-cpus 3-4 --reps 5
 
 # memory: a soak long enough to mean something (45 minutes or more per source, on pools
 # that do not repeat within it), and the sweep of heavy pages against a fresh API
-$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src --corpus $C --out $E \
+$PY tools/load/perf_run.py --label base --tree $B --corpus $C --out $E \
     --reps 1 --phases ladder,soak,memory-sweep --mixes session --soak-seconds 2700 --soak-levels 80 \
     --memory-sweep-requests C:/ot/perf/mem/hubs400.jsonl
 
@@ -62,8 +65,7 @@ $PY tools/load/perf_compare.py $E/base-<UTC>.json $E/cand-<UTC>.json
 
 # engine floor and ceiling on a running stack (perf_run --keep-stack, or perf_stack.py up):
 # per class and for the session mix, the engines alone against the full stack
-$PY tools/load/perf_floor.py run --stack h1 --src <baseline>/services/api/src --corpus $C --out $E \
-    --ladder --mix session
+$PY tools/load/perf_floor.py run --stack h1 --tree $B --corpus $C --out $E --ladder --mix session
 
 # identity gate: golden corpus, edge corpus, clocks, protocol
 python tools/load/golden.py record --base-url http://127.0.0.1:8600 --requests $C/golden.jsonl --output base.jsonl
@@ -73,6 +75,19 @@ python tools/load/golden_clocks.py --src-a <baseline>/services/api/src --src-b <
     --requests $C/golden.jsonl --out C:/ot/perf/harness/clocks/<name> [--stepping | --stack h1]
 python tools/load/proto_probe.py diff http://127.0.0.1:8600 http://127.0.0.1:8621
 ```
+
+Each source runs in **its own image**: `--tree DIR` builds `DIR/services/api/Dockerfile`
+with `DIR/services/api/uv.lock` and `DIR/apps/web` exactly as production does (tag
+`ot-perf-tree:<commit12>-<hash of every build input>`, reused when it exists), then adds
+only the harness's clock shim on top. Two sources that differ in a dependency (an event
+loop package) or an image variable (`UVICORN_*`, `MALLOC_*`) are therefore each measured
+with their own. The evidence records per source the image id, its environment and the
+versions of uvicorn, uvloop, httptools, h11, httpx, httpcore, anyio, starlette, fastapi,
+pydantic (`image`), and per repetition the running container's resolved environment and
+whether uvloop is loaded in the server process (`reps[*].apiContainer`);
+`perf_compare.py` prints them and says when they differ. `--src DIR` (only the Python
+package replaced on a shared `--image`) remains for quick checks of source-only changes
+and is flagged in the comparison.
 
 Reading an evidence file (`kind: ot-perf-evidence`): `summary.maxSustainableRps` has, per
 mix and per class, the median over repetitions with `min`, `max` and `spreadPct`, the rate
@@ -129,6 +144,11 @@ Validity and noise, enforced or recorded by the tools:
 - Docker Desktop runs in a virtual machine whose CPUs the Windows host schedules: pauses
   of tens of milliseconds happen and cannot be pinned away. They bound how stable p99 and
   maxima can be; medians, p95 and CPU per request are the stable numbers.
+- A ladder that sends more requests than its pools hold repeats requests
+  (`requestsRepeated`, `poolWrapsMax`; `perf_compare.py` lists them). Against a server
+  that caches answers, repeats are cheaper than real traffic, so that rate is an upper
+  bound: the 5% corpus is too small for a fast candidate, build a larger one
+  (`corpus.py build --pool-scale 1.0`) before quoting its mixed rate.
 - Latency does not warn of memory exhaustion: a process can answer at a flat latency until
   the kernel kills it. A memory statement needs the long soak or the sweep above; the
   default three-minute soaks only show that the series is being recorded. The 5% corpus
