@@ -1087,3 +1087,33 @@ def test_500_concurrent_requests_leave_no_socket_open():
     assert lean[3] == default[3]
     assert lean[4] == set()
     assert lean[5] is True
+
+
+def test_the_api_builds_its_motis_client_on_this_transport() -> None:
+    from types import SimpleNamespace
+
+    from opentransit.api.lifecycle import _motis_client
+
+    settings = SimpleNamespace(engine_timeout_seconds=1.2)
+    injected = httpx.MockTransport(lambda request: httpx.Response(200))
+
+    async def scenario():
+        async with (
+            _motis_client("http://127.0.0.1:8080", settings, None) as plain,
+            _motis_client("https://engine.test", settings, None) as secure,
+            _motis_client("http://127.0.0.1:8080", settings, injected) as mocked,
+        ):
+            return (
+                type(plain._transport),
+                type(secure._transport),
+                mocked._transport,
+                [client.headers["accept-encoding"] for client in (plain, secure, mocked)],
+                (plain.timeout, plain.trust_env, plain.follow_redirects, str(plain.base_url)),
+            )
+
+    lean, default, kept, encodings, rest = asyncio.run(scenario())
+    assert lean is MotisTransport
+    assert default is httpx.AsyncHTTPTransport
+    assert kept is injected
+    assert encodings == ["identity"] * 3
+    assert rest == (httpx.Timeout(1.2), False, False, "http://127.0.0.1:8080")

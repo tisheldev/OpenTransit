@@ -20,6 +20,7 @@ from opentransit.build.activation import read_binding
 from opentransit.config import Settings
 from opentransit.core.artifacts import ArtifactDigests, verify_address_composite
 from opentransit.motis import MotisClient
+from opentransit.motis_transport import MotisTransport
 from opentransit.runtime import AddressProviderBinding, RuntimeSnapshot, capture_snapshot
 from opentransit.search_readiness import (
     READY,
@@ -29,6 +30,30 @@ from opentransit.search_readiness import (
     prepare_search,
     retry_until_ready,
 )
+
+
+def _motis_client(origin: str, settings: Settings, transport) -> httpx.AsyncClient:
+    """The client for every MOTIS call.
+
+    MOTIS closes the connection after each answer, so httpx's pooled transport reconnects
+    for every call anyway; ``MotisTransport`` does only that, and fails the same way (see
+    its module). An injected transport is kept, and so is httpx's own for an origin that is
+    not plain HTTP.
+
+    ``Accept-Encoding: identity`` spares both processes the gzip pass on loopback. MOTIS's
+    answer decodes to the same bytes, and every size limit on a MOTIS response counts
+    decoded bytes, so the limits trip where they did.
+    """
+    if transport is None and httpx.URL(origin).scheme == "http":
+        transport = MotisTransport()
+    return httpx.AsyncClient(
+        base_url=origin,
+        timeout=settings.engine_timeout_seconds,
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        headers={"Accept-Encoding": "identity"},
+    )
 
 
 async def _load_address_provider(
@@ -428,13 +453,7 @@ def make_lifespan(settings: Settings, transport, clock, signal_installer):
             async def snapshot_factory(binding):
                 if binding.probe_path is None or binding.source_check_path is None:
                     raise ValueError("Managed activation requires probe and source-check evidence")
-                client = httpx.AsyncClient(
-                    base_url=binding.engine_origin,
-                    timeout=settings.engine_timeout_seconds,
-                    transport=transport,
-                    trust_env=False,
-                    follow_redirects=False,
-                )
+                client = _motis_client(binding.engine_origin, settings, transport)
                 address_provider = None
                 # Reuse the hashes computed when the binding was verified for this activation.
                 digests = binding.artifact_digests or ArtifactDigests()
@@ -565,13 +584,7 @@ def make_lifespan(settings: Settings, transport, clock, signal_installer):
                                     )
             return
 
-        async with httpx.AsyncClient(
-            base_url=settings.motis_url,
-            timeout=settings.engine_timeout_seconds,
-            transport=transport,
-            trust_env=False,
-            follow_redirects=False,
-        ) as client:
+        async with _motis_client(settings.motis_url, settings, transport) as client:
             address_provider = None
             # One digest per artifact for this startup, shared by both verification steps.
             digests = ArtifactDigests()
