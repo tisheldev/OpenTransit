@@ -10,12 +10,19 @@ Timing: read timeouts are 0.5 s; data that must arrive in time is paced 0.1 s ap
 stall lasts until the client gives up, so neither side of a comparison depends on scheduling
 unless the machine stalls for 0.4 s. A reset is sent 0.15 s after the bytes before it, so
 both clients have read those bytes before the connection fails.
+
+Event loops: the API runs on uvloop where the image has it and on asyncio's own loop
+elsewhere, and the two differ exactly where a transport touches the loop (connecting,
+flow control, aborting, end of stream). So every test runs once per loop this interpreter
+has, with the default transport as the oracle on that same loop.
 """
 
 import asyncio
+import contextlib
 import datetime
 import gc
 import gzip
+import importlib.util
 import os
 import random
 import socket
@@ -28,6 +35,26 @@ import httpx
 import pytest
 
 from opentransit.motis_transport import MotisTransport
+
+LOOPS = ["asyncio", "uvloop"] if importlib.util.find_spec("uvloop") else ["asyncio"]
+LOOP = {"factory": None}  # set for each test by ``event_loop_kind``
+
+
+@pytest.fixture(autouse=True, params=LOOPS)
+def event_loop_kind(request):
+    if request.param == "uvloop":
+        import uvloop
+
+        LOOP["factory"] = uvloop.new_event_loop
+    try:
+        yield request.param
+    finally:
+        LOOP["factory"] = None
+
+
+def run_in_loop(main):
+    return asyncio.run(main, loop_factory=LOOP["factory"])
+
 
 TIMEOUT = 0.5
 PACE = 0.1
@@ -206,7 +233,7 @@ def both(script, mode, **kwargs):
             observe(MotisTransport, script, mode, **kwargs),
         )
 
-    return asyncio.run(run())
+    return run_in_loop(run())
 
 
 def payload(size: int) -> bytes:
@@ -697,8 +724,8 @@ def test_request_bodies_are_framed_the_same_way(chunked):
         wire = bytes(received).replace(str(port).encode(), b"<port>")
         return response.status_code, response.content, wire
 
-    default = asyncio.run(run(default_transport))
-    lean = asyncio.run(run(MotisTransport))
+    default = run_in_loop(run(default_transport))
+    lean = run_in_loop(run(MotisTransport))
     assert default[:2] == (200, b"ok") and b"hello" in default[2]
     assert lean == default
 
@@ -719,37 +746,86 @@ def test_connection_refused_is_a_connect_error(mode):
         outcome.pop("error_request")
         return outcome
 
-    default = asyncio.run(run(default_transport))
-    lean = asyncio.run(run(MotisTransport))
+    default = run_in_loop(run(default_transport))
+    lean = run_in_loop(run(MotisTransport))
     assert default["error"] == "httpx.ConnectError"
     assert default["message"] == "All connection attempts failed"
     assert lean == default
 
 
-async def never_connects(sock, address):
-    never_connects.sockets.append(sock)
-    await asyncio.Event().wait()
+def socket_descriptors() -> int | None:
+    """Open sockets of this process (Linux). Sockets only: uvloop keeps one spare
+    descriptor on /dev/null from its first listening socket on."""
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        return None  # not Linux: the engine's count of closed client sockets still applies
+    count = 0
+    for name in names:
+        with contextlib.suppress(OSError):
+            count += os.readlink(f"/proc/self/fd/{name}").startswith("socket:")
+    return count
+
+
+class UnansweredConnect:
+    """An origin where a connect gets no answer, and how many sockets are still trying.
+
+    Linux: a listening socket whose accept queue is full drops further SYNs, whichever loop
+    does the connecting (uvloop connects inside libuv). Elsewhere a full queue refuses
+    instead, and both transports connect through ``loop.sock_connect``, so that is replaced.
+    Enter it inside the running loop.
+    """
+
+    def __enter__(self):
+        self.held = []
+        self.attempts = []
+        if sys.platform == "linux":
+            server = socket.socket()
+            server.bind(("127.0.0.1", 0))
+            server.listen(0)
+            self.held.append(server)
+            for _ in range(3):
+                filler = socket.socket()
+                filler.setblocking(False)
+                filler.connect_ex(server.getsockname())
+                self.held.append(filler)
+            self.url = f"http://127.0.0.1:{server.getsockname()[1]}"
+            self.before = socket_descriptors()
+        else:
+            self.url = "http://127.0.0.1:9"
+            asyncio.get_running_loop().sock_connect = self._never_connects
+        return self
+
+    def __exit__(self, *exc):
+        for sock in self.held:
+            sock.close()
+
+    async def _never_connects(self, sock, address):
+        self.attempts.append(sock)
+        await asyncio.Event().wait()
+
+    def still_open(self) -> int:
+        if sys.platform == "linux":
+            return socket_descriptors() - self.before
+        return sum(sock.fileno() != -1 for sock in self.attempts)
 
 
 @pytest.mark.parametrize("mode", MODES)
 def test_connect_timeout(mode):
-    """Both transports connect through the loop, so a connect that never completes is made
-    by replacing the loop's ``sock_connect``; no routing or backlog trick is involved."""
-
     async def run(make_transport):
-        never_connects.sockets = []
-        asyncio.get_running_loop().sock_connect = never_connects
-        timeout = httpx.Timeout(5, connect=0.2)
-        async with new_client("http://127.0.0.1:9", make_transport(), timeout) as client:
-            outcome = await exchange(client, mode)
-        await asyncio.sleep(0.05)
-        return outcome, [sock.fileno() for sock in never_connects.sockets]
+        with UnansweredConnect() as origin:
+            timeout = httpx.Timeout(5, connect=0.2)
+            async with new_client(origin.url, make_transport(), timeout) as client:
+                outcome = await exchange(client, mode)
+                await asyncio.sleep(0.05)
+                outcome["error_request"] = outcome["error_request"].replace(origin.url, "")
+                return outcome, origin.still_open()
 
-    default, default_fds = asyncio.run(run(default_transport))
-    lean, lean_fds = asyncio.run(run(MotisTransport))
+    default, default_open = run_in_loop(run(default_transport))
+    lean, lean_open = run_in_loop(run(MotisTransport))
     assert default["error"] == "httpx.ConnectTimeout" and default["message"] == ""
     assert lean == default
-    assert lean_fds == default_fds == [-1]  # the abandoned socket is closed
+    assert lean_open == default_open == 0  # the abandoned socket is closed
 
 
 def test_write_timeout_when_the_engine_stops_reading():
@@ -765,8 +841,8 @@ def test_write_timeout_when_the_engine_stops_reading():
         outcome.pop("error_request")
         return outcome
 
-    default = asyncio.run(run(default_transport))
-    lean = asyncio.run(run(MotisTransport))
+    default = run_in_loop(run(default_transport))
+    lean = run_in_loop(run(MotisTransport))
     if sys.platform == "linux":
         assert default["error"] == "httpx.WriteTimeout" and default["message"] == ""
     assert lean == default
@@ -790,10 +866,10 @@ def test_pool_timeout_when_every_connection_is_in_use():
             ]
             return outcomes, engine.connections
 
-    default = asyncio.run(
+    default = run_in_loop(
         run(httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=2), trust_env=False))
     )
-    lean = asyncio.run(run(MotisTransport(max_connections=2)))
+    lean = run_in_loop(run(MotisTransport(max_connections=2)))
     ok = (200, None, None)
     assert default[0] == [ok, ok, (None, "httpx.PoolTimeout", ""), ok, ok]
     assert lean == default
@@ -805,9 +881,9 @@ def test_unsupported_schemes_are_refused():
         async with httpx.AsyncClient(transport=MotisTransport()) as client:
             return await exchange(client, "get", path=url)
 
-    outcome = asyncio.run(run("https://127.0.0.1:9/"))
+    outcome = run_in_loop(run("https://127.0.0.1:9/"))
     assert outcome["error"] == "httpx.UnsupportedProtocol"
-    outcome = asyncio.run(run("ftp://127.0.0.1:9/"))
+    outcome = run_in_loop(run("ftp://127.0.0.1:9/"))
     assert outcome["error"] == "httpx.UnsupportedProtocol"
     assert outcome["message"] == "Request URL has an unsupported protocol 'ftp://'."
 
@@ -897,19 +973,12 @@ def test_request_bytes_on_the_wire_are_identical():
                         assert response.content == JSON
             return engine.requests
 
-    requests = asyncio.run(run())
+    requests = run_in_loop(run())
     assert len(requests) == 4 * len(cases) and len(cases) >= 240
     default, lean = requests[: 2 * len(cases)], requests[2 * len(cases) :]
     assert lean == default
     assert len(set(default)) > 200
     assert all(b"Connection: keep-alive\r\n" in request for request in default)
-
-
-def open_descriptors() -> int | None:
-    try:
-        return len(os.listdir("/proc/self/fd"))
-    except OSError:
-        return None  # not Linux: the engine's count of closed client sockets still applies
 
 
 async def settle() -> set:
@@ -925,7 +994,7 @@ def run_without_leaks(main):
     gc.collect()  # earlier tests' garbage is not this run's leak
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        result = asyncio.run(main())
+        result = run_in_loop(main())
         gc.collect()
     leaks = [str(item.message) for item in caught if issubclass(item.category, ResourceWarning)]
     if sys.platform == "win32":
@@ -974,7 +1043,7 @@ def test_cancellation_closes_the_socket_and_leaks_nothing(point, deadline, mode)
             gone = engine.clients_gone
         return raised, gone, await settle()
 
-    default = asyncio.run(run(default_transport))
+    default = run_in_loop(run(default_transport))
     lean = run_without_leaks(lambda: run(MotisTransport))
     assert lean[0] == default[0] == ("TimeoutError" if deadline else "CancelledError")
     assert lean[1] == default[1] == 1
@@ -983,16 +1052,17 @@ def test_cancellation_closes_the_socket_and_leaks_nothing(point, deadline, mode)
 
 def test_cancellation_while_connecting_closes_the_socket():
     async def run():
-        never_connects.sockets = []
-        asyncio.get_running_loop().sock_connect = never_connects
-        async with new_client("http://127.0.0.1:9", MotisTransport(), 30) as client:
-            task = asyncio.create_task(exchange(client, "get"))
-            await asyncio.sleep(0.05)
-            task.cancel()
-            raised = (await asyncio.gather(task, return_exceptions=True))[0]
-        return type(raised).__name__, never_connects.sockets[0].fileno(), await settle()
+        with UnansweredConnect() as origin:
+            async with new_client(origin.url, MotisTransport(), 30) as client:
+                task = asyncio.create_task(exchange(client, "get"))
+                await asyncio.sleep(0.05)
+                trying = origin.still_open()
+                task.cancel()
+                raised = (await asyncio.gather(task, return_exceptions=True))[0]
+                await asyncio.sleep(0.05)
+                return type(raised).__name__, trying, origin.still_open(), await settle()
 
-    assert run_without_leaks(run) == ("CancelledError", -1, set())
+    assert run_without_leaks(run) == ("CancelledError", 1, 0, set())
 
 
 def test_cancelled_requests_give_their_place_back():
@@ -1035,7 +1105,7 @@ def test_abandoned_stream_closes_the_socket():
                 await asyncio.wait_for(engine.client_gone.wait(), 2)
         return received > 0, await settle()
 
-    assert asyncio.run(run(default_transport))[0] is True
+    assert run_in_loop(run(default_transport))[0] is True
     assert run_without_leaks(lambda: run(MotisTransport)) == (True, set())
 
 
@@ -1051,7 +1121,7 @@ def test_closing_the_client_fails_requests_in_flight():
             await asyncio.wait_for(engine.client_gone.wait(), 2)
         return outcome["error"], outcome["message"], outcome["body_before_error"]
 
-    default = asyncio.run(run(default_transport))
+    default = run_in_loop(run(default_transport))
     assert default == ("httpx.ReadError", "", b'{"itin')
     assert run_without_leaks(lambda: run(MotisTransport)) == default
 
@@ -1060,7 +1130,7 @@ def test_500_concurrent_requests_leave_no_socket_open():
     count = 500
 
     async def run(make_transport):
-        before = open_descriptors()
+        before = socket_descriptors()
         async with FakeEngine([MOTIS_HEAD + b"\r\n" + JSON, HALF_CLOSE], backlog=count) as engine:
             async with new_client(engine.url, make_transport(), 30) as client:
                 responses = await asyncio.gather(
@@ -1076,10 +1146,10 @@ def test_500_concurrent_requests_leave_no_socket_open():
             requests = sorted(request.replace(port, b"<port>") for request in engine.requests)
             connections = engine.connections
         left = await settle()
-        after = open_descriptors()
+        after = socket_descriptors()
         return bodies, connections, gone, requests, left, (after == before)
 
-    default = asyncio.run(run(default_transport))
+    default = run_in_loop(run(default_transport))
     lean = run_without_leaks(lambda: run(MotisTransport))
     assert lean[0] == default[0] == {JSON}
     assert lean[1] == default[1] == count  # the engine closes each one: no reuse either way
@@ -1111,7 +1181,7 @@ def test_the_api_builds_its_motis_client_on_this_transport() -> None:
                 (plain.timeout, plain.trust_env, plain.follow_redirects, str(plain.base_url)),
             )
 
-    lean, default, kept, encodings, rest = asyncio.run(scenario())
+    lean, default, kept, encodings, rest = run_in_loop(scenario())
     assert lean is MotisTransport
     assert default is httpx.AsyncHTTPTransport
     assert kept is injected
