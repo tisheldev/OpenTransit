@@ -19,6 +19,12 @@ check, after coverage and before coverage (``CLOCKS``).
 steps the same processes through the other clocks and replays at each. Only this catches a
 cache that keeps serving an earlier clock's ``meta``/freshness or skips the expiry gate.
 
+``--stack NAME`` runs the stepping pass on a private ``perf_stack.py`` stack instead of the
+shared dev engines (which other work may be loading: an engine timeout there is a
+difference here). One API at a time: source A is started with the stepping clock, stepped
+through every clock and recorded, then source B, then each clock's recordings are diffed;
+afterwards the stack runs source A with its ordinary pinned clock again.
+
 Outputs (new directory; never overwritten): ``<label>-<n>.jsonl`` recordings and
 ``summary.json`` with each clock's status counts and diff summary. Exit 1 on any difference.
 Containers are ``ot-perf-dev-api-<name>a`` / ``<name>b`` on ``--ports`` (default 8620, 8621).
@@ -110,21 +116,19 @@ def step(name: str, clock: str) -> None:
         f"printf %s '{clock}' > {NOW_FILE}.new && mv {NOW_FILE}.new {NOW_FILE}")  # fmt: skip
 
 
-def record_pair(
-    out: Path, index: int, clock: str, ports: list[int], requests: str, state: dict
-):
-    recordings = []
-    entry = {"clock": clock, "state": state}
-    for label, port in zip(("a", "b"), ports, strict=True):
-        path = out / f"{label}-{index}.jsonl"
-        proc = tool("golden.py", "record", "--base-url", f"http://127.0.0.1:{port}",
-                    "--requests", requests, "--output", str(path), check=False)  # fmt: skip
-        entry[label] = (
-            json.loads(proc.stdout)
-            if proc.returncode == 0
-            else {"error": proc.stderr[-500:]}
-        )
-        recordings.append(path)
+def record_one(out: Path, label: str, index: int, url: str, requests: str) -> dict:
+    path = out / f"{label}-{index}.jsonl"
+    proc = tool("golden.py", "record", "--base-url", url, "--requests", requests,
+                "--output", str(path), check=False)  # fmt: skip
+    return (
+        json.loads(proc.stdout)
+        if proc.returncode == 0
+        else {"error": proc.stderr[-500:]}
+    )
+
+
+def diff_pair(out: Path, index: int, entry: dict) -> dict:
+    recordings = [out / f"{label}-{index}.jsonl" for label in ("a", "b")]
     if all(path.is_file() for path in recordings):
         proc = tool(
             "golden.py", "diff", str(recordings[0]), str(recordings[1]), check=False
@@ -142,6 +146,53 @@ def record_pair(
     return entry
 
 
+def record_pair(
+    out: Path, index: int, clock: str, ports: list[int], requests: str, state: dict
+):
+    entry = {"clock": clock, "state": state}
+    for label, port in zip(("a", "b"), ports, strict=True):
+        entry[label] = record_one(
+            out, label, index, f"http://127.0.0.1:{port}", requests
+        )
+    return diff_pair(out, index, entry)
+
+
+def private_stack(args, clocks: list[str]) -> list[dict]:
+    """Stepping pass on a ``perf_stack.py`` stack: one API at a time, A then B, then diff."""
+    import perf_stack
+
+    state = perf_stack.load_state(args.stack)
+    api, url = state["names"]["api"], state["hostUrls"]["api"]
+    uvicorn = (
+        f"printf %s '{clocks[0]}' > {NOW_FILE} && exec /app/.venv/bin/uvicorn "
+        "perf_app:create_app --factory --host 0.0.0.0 --port 8000 --no-access-log "
+        "--log-level info --timeout-graceful-shutdown 25"
+    )
+    sequence = [
+        *clocks,
+        clocks[0],
+    ]  # and back: later clocks must not leak into the first
+    entries = [{"clock": clock, "state": {"stack": args.stack}} for clock in sequence]
+    try:
+        for label, src in (("a", args.src_a), ("b", args.src_b)):
+            perf_stack.api_swap(
+                args.stack, src, verify=False, env=[f"OT_PERF_NOW_FILE={NOW_FILE}"],
+                command=["sh", "-c", uvicorn],
+            )  # fmt: skip
+            for index, clock in enumerate(sequence):
+                run("docker", "exec", api, "sh", "-c",
+                    f"printf %s '{clock}' > {NOW_FILE}.new && mv {NOW_FILE}.new {NOW_FILE}")  # fmt: skip
+                entries[index][label] = record_one(
+                    args.out, label, index, url, args.requests
+                )
+    finally:
+        if not args.keep:  # back to the ordinary pinned-clock API of source A
+            perf_stack.api_swap(
+                args.stack, args.src_a, verify=False, env=[], command=[]
+            )
+    return [diff_pair(args.out, index, entry) for index, entry in enumerate(entries)]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--src-a", required=True)
@@ -150,6 +201,9 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--clocks", default=",".join(CLOCKS))
     parser.add_argument("--stepping", action="store_true")
+    parser.add_argument(
+        "--stack", help="run on this perf_stack.py stack (stepping only)"
+    )
     parser.add_argument("--name", default="hclk", help="container name stem")
     parser.add_argument("--ports", default="8620,8621")
     parser.add_argument("--start-timeout", type=float, default=600)
@@ -164,7 +218,9 @@ def main() -> int:
     sources = [args.src_a, args.src_b]
     results = []
     try:
-        if args.stepping:
+        if args.stack:
+            results = private_stack(args, clocks)
+        elif args.stepping:
             state = {
                 name: start(name, port, src, clocks[0], True, args.start_timeout)
                 for name, port, src in zip(names, ports, sources, strict=True)
@@ -193,7 +249,7 @@ def main() -> int:
                     record_pair(args.out, index, clock, ports, args.requests, state)
                 )
     finally:
-        if not args.keep:
+        if not args.keep and not args.stack:
             for name in names:
                 tool("perf_dev.py", "api-down", "--name", name, check=False)
     different = [
@@ -201,7 +257,8 @@ def main() -> int:
         if item["diff"].get("differences") != 0 or len(set(item["state"].values())) > 1
     ]  # fmt: skip
     summary = {
-        "mode": "stepping" if args.stepping else "restart per clock", "sourceA": args.src_a,
+        "mode": "stepping" if args.stepping or args.stack else "restart per clock",
+        "stack": args.stack or "shared dev engines (perf_dev.py)", "sourceA": args.src_a,
         "sourceB": args.src_b, "requests": args.requests, "clocks": results,
         "clocksWithDifferences": different,
     }  # fmt: skip

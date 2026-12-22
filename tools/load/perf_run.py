@@ -4,8 +4,10 @@ Measurement tooling only (not acceptance evidence, not a Fargate test). One comm
 up the stack of ``perf_stack.py`` on a pinned CPU, and for each source tree and repetition
 restarts the API from that source and runs the phases below with ``perf_load.py`` (in the
 generator container, away from the server's CPU). With ``--src-b`` the two sources are
-interleaved A, B, A, B ... on the same warm engines in the same session, so slow drifts of
-the machine hit both.
+interleaved on the same warm engines in the same session, so slow drifts of the machine hit
+both; the order alternates (A,B then B,A ...) because whichever goes first meets engines
+that have not yet seen that repetition's requests, and both get the same requests and seed
+within a repetition. ``perf_compare.py`` then compares them pairwise by repetition.
 
     # baseline alone (official: quiet machine, no other containers on the CPUs)
     uv run --project services/api --locked python tools/load/perf_run.py \
@@ -20,9 +22,12 @@ the machine hit both.
 Phases (``--phases``, comma list; default all but ``engine``)
     golden    Record ``<corpus>/golden.jsonl`` with ``golden.py`` (first repetition); diff the
               recordings of two sources with ``golden.py diff``.
-    service   Closed loop, one connection, each class alone: first-touch and warm latency,
-              the API's own ``duration_ms`` (joined by ``X-Request-ID``), and CPU
-              milliseconds per request per container.
+    service   Closed loop, one connection, each class alone: every request once
+              (``unique``: new to this API process, as real traffic mostly is; the engines
+              were pre-warmed with the same requests, so this is the API's cold-cache cost,
+              not a cold engine) and the same requests again (``repeat``: what the API's
+              caches make of an exact repetition). Latency, the API's own ``duration_ms``
+              (joined by ``X-Request-ID``) and CPU milliseconds per request per container.
     ladder    For each mix (``--mixes``): open-loop steps up to the maximum sustainable rate
               under the SLO (``--slo-quantile``, ``--slo-ms``, ``--max-error-rate``).
     classes   The same ladder for single classes (``--ladder-classes``).
@@ -210,8 +215,24 @@ class Runner:
             "classes": out,
         }
 
+    def prewarm(self, classes: dict) -> float:
+        """The service requests once, discarded: the engines have then seen them for all."""
+        started = time.time()
+        for name, value in classes.items():
+            spec = {
+                "mode": "closed", "label": f"prewarm/{name}", "users": 1, "passes": 1,
+                "count": self.args.service_count, "classes": gen_classes({name: value}),
+                "seed": self.args.seed, "probes": {},
+            }  # fmt: skip
+            self.generate(
+                spec, timeout=self.args.service_count * self.args.timeout + 120
+            )
+        return round(time.time() - started, 1)
+
     def service(self, classes: dict) -> dict:
-        """Each class alone, one connection, two passes over the same requests."""
+        """Each class alone, one connection: every request once (``unique``: new to this API
+        process, as real traffic mostly is), then the same requests again (``repeat``: what
+        the API's own caches make of an exact repetition)."""
         out = {}
         for name, value in classes.items():
             count = self.args.service_count
@@ -228,7 +249,7 @@ class Runner:
                 block = item["classes"][name]
                 rows.append(
                     {
-                        "pass": "first" if item["pass"] == 1 else "warm",
+                        "pass": "unique" if item["pass"] == 1 else "repeat",
                         "requests": block["scheduled"], "statuses": block["statuses"],
                         "clientMs": block["latencyMs"], "bytesMean": block["bytes"]["mean"],
                         "cpuMsPerRequest": {
@@ -242,11 +263,12 @@ class Runner:
                 "passes": rows,
                 "server": result["server"]["classes"].get(name),
             }
-            warm = rows[1]
+            unique, again = rows
             say(
-                f"  service {name}: warm p50 {warm['clientMs'].get('p50')} ms, p95 "
-                f"{warm['clientMs'].get('p95')} ms, CPU ms/request {warm['cpuMsPerRequest']}, "
-                f"{warm['statuses']}"
+                f"  service {name}: unique p50 {unique['clientMs'].get('p50')} ms, p95 "
+                f"{unique['clientMs'].get('p95')} ms, CPU ms/request "
+                f"{unique['cpuMsPerRequest']}, {unique['statuses']}; repeat p50 "
+                f"{again['clientMs'].get('p50')} ms, CPU {again['cpuMsPerRequest'].get('task')}"
             )
         return out
 
@@ -441,15 +463,16 @@ def summarize(evidence: dict) -> dict:
     for rep in reps:
         for name, result in rep["phases"].get("service", {}).items():
             bucket = service.setdefault(name, {})
-            warm, first = result["passes"][1], result["passes"][0]
-            bucket.setdefault("warmP50Ms", []).append(warm["clientMs"].get("p50"))
-            bucket.setdefault("warmP95Ms", []).append(warm["clientMs"].get("p95"))
-            bucket.setdefault("firstP50Ms", []).append(first["clientMs"].get("p50"))
-            bucket.setdefault("firstP95Ms", []).append(first["clientMs"].get("p95"))
-            server = (result.get("server") or {}).get("serverMs", {})
-            bucket.setdefault("serverP50Ms", []).append(server.get("p50"))
-            for group, value in warm["cpuMsPerRequest"].items():
-                bucket.setdefault(f"cpuMsPerRequest.{group}", []).append(value)
+            unique, again = result["passes"][0], result["passes"][1]
+            for label, row in (("unique", unique), ("repeat", again)):
+                for q in ("p50", "p95"):
+                    bucket.setdefault(f"{label} {q} ms", []).append(
+                        row["clientMs"].get(q)
+                    )
+                for group, value in row["cpuMsPerRequest"].items():
+                    bucket.setdefault(f"{label} CPU ms/request {group}", []).append(
+                        value
+                    )
     out["service"] = {
         name: {key: spread(values) for key, values in bucket.items()}
         for name, bucket in service.items()
@@ -714,6 +737,12 @@ def main() -> int:
             "session": stamp,
             "reps": [],
         }  # fmt: skip
+
+    if "service" in phases:
+        say("pre-warm: the service requests once through the running API (discarded)")
+        seconds = Runner(args, state).prewarm(single)
+        for side in sides:
+            side["evidence"]["prewarmSeconds"] = seconds
 
     for rep in range(1, args.reps + 1):
         # A,B then B,A then A,B ...: whichever source goes first meets colder engines, so

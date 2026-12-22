@@ -37,8 +37,9 @@ G=C:/ot/generations/20261114           # prepared generation (read-only)
 C=C:/ot/perf/harness/corpus/v1         # request corpus
 E=C:/ot/perf/harness/evidence          # evidence directory (files are never overwritten)
 
-# once per generation: the request corpus (needs a serving API for that generation)
-$PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out $C
+# once per generation: the request corpus (needs a serving, otherwise idle API for that
+# generation; --pool-scale 1.0 is the full size and takes hours, 0.05 a few minutes)
+$PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out $C --pool-scale 0.05
 
 # baseline alone, all phases, three repetitions
 $PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
@@ -59,7 +60,7 @@ python tools/load/golden.py record --base-url http://127.0.0.1:8600 --requests $
 python tools/load/golden.py diff base.jsonl cand.jsonl
 python tools/load/corpus_edge.py --api http://127.0.0.1:8600 --output edge.jsonl
 python tools/load/golden_clocks.py --src-a <baseline>/services/api/src --src-b <candidate>/services/api/src \
-    --requests $C/golden.jsonl --out C:/ot/perf/harness/clocks/<name> [--stepping]
+    --requests $C/golden.jsonl --out C:/ot/perf/harness/clocks/<name> [--stepping | --stack h1]
 python tools/load/proto_probe.py diff http://127.0.0.1:8600 http://127.0.0.1:8621
 ```
 
@@ -67,7 +68,9 @@ Reading an evidence file (`kind: ot-perf-evidence`): `summary.maxSustainableRps`
 mix and per class, the median over repetitions with `min`, `max` and `spreadPct`, the rate
 at which the load-balancer check never failed twice in a row, and CPU milliseconds per
 request per container at that rate; `summary.service` has the single-connection service
-table; `summary.concurrentUsers` applies the client-derived **model** to the measured rate
+table (`unique`: each request once, new to that API process; `repeat`: the same requests
+again, which is where an API-side cache shows); `summary.fixedRate` the soak, overload and
+recovery runs; `summary.concurrentUsers` applies the client-derived **model** to the measured rate
 (a model, not a measurement); `reps[*].phases` holds every step's raw summary. A file with
 `"shakedown": true` is a tool check, not a result.
 
@@ -79,8 +82,12 @@ Validity and noise, enforced or recorded by the tools:
   generator CPUs; each step records what else ran on the measurement CPU
   (`measurementCpus.unattributedShare`).
 - A CPU micro-benchmark runs on the measurement CPU before and after every repetition.
-- Run at least three repetitions; a difference counts only when the two ranges of
-  repetition values do not overlap (`perf_compare.py` says `distinct` or `within noise`).
+- Two sources of one `perf_run.py` session get the same requests and seed in each
+  repetition and are compared pairwise; `perf_compare.py` says `distinct` only when every
+  pair moves the same way by more than the noise threshold, and prints the chance of that
+  happening by luck (25% with three repetitions, 6% with five). Repetitions differ in
+  their requests on purpose, so the spread over repetitions is workload variation plus
+  machine noise, not machine noise alone.
 - Docker Desktop runs in a virtual machine whose CPUs the Windows host schedules: pauses
   of tens of milliseconds happen and cannot be pinned away. They bound how stable p99 and
   maxima can be; medians, p95 and CPU per request are the stable numbers.
