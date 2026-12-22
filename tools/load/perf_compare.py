@@ -164,18 +164,29 @@ def report(paths: list, output: Path | None = None, noise: float = 0.03) -> dict
     repeated = sorted(
         {
             f"{item['label']} {name}"
+            + (
+                f" ({row['replayedShareMax']:.0%})"
+                if row.get("replayedShareMax") is not None
+                else ""
+            )
             for item in files
             for name, row in item.get("summary", {})
             .get("maxSustainableRps", {})
             .items()
             if row.get("requestsRepeated")
         }
+        | {
+            f"{item['label']} {name} ({row['replayedShare']:.0%})"
+            for item in files
+            for name, row in item.get("summary", {}).get("fixedRate", {}).items()
+            if (row.get("replayedShare") or 0) > 0.01
+        }
     )
     if repeated:
         print(
-            "NOTE: these ladders sent more requests than their pools hold, so requests "
-            "repeated (cheaper than real traffic on a caching server; an upper bound): "
-            + ", ".join(repeated)
+            "NOTE: in these runs part of the requests had already been sent to the same API "
+            "process (cheaper than real traffic on a server that caches answers: an upper "
+            "bound; a larger corpus removes it): " + ", ".join(repeated)
         )
     out["laddersWithRepeatedRequests"] = repeated
     excluded = sorted(

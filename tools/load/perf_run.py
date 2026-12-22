@@ -16,7 +16,7 @@ within a repetition. ``perf_compare.py`` then compares them pairwise by repetiti
     # baseline alone (official: quiet machine, no other containers on the CPUs)
     uv run --project services/api --locked python tools/load/perf_run.py \
         --label base --src C:/ot/perf/base/services/api/src \
-        --corpus C:/ot/perf/harness/corpus/v1 --out C:/ot/perf/harness/evidence --cpu 2
+        --corpus C:/ot/perf/harness/corpus/v2 --out C:/ot/perf/harness/evidence --cpu 2
     # baseline against a candidate, interleaved, three repetitions each
     ... perf_run.py --label base --src <base>/services/api/src \
         --label-b cand --src-b <candidate>/services/api/src --reps 3 ...
@@ -81,6 +81,7 @@ labelled and must not be published.
 """
 
 import argparse
+import bisect
 import hashlib
 import json
 import re
@@ -96,7 +97,7 @@ from pathlib import Path
 
 import perf_stack
 from perf_dev import DEFAULT_NOW, ENV, docker
-from perf_load import users_model
+from perf_load import _matches, users_model
 
 REPO = Path(__file__).resolve().parents[2]
 LOAD = Path(__file__).resolve().parent
@@ -173,14 +174,211 @@ def load_mix(name: str, corpus: Path) -> dict:
     }  # fmt: skip
 
 
-def gen_classes(classes: dict, offset: int = 0, fraction: float = 0.0) -> dict:
+def gen_classes(
+    classes: dict,
+    offset: int = 0,
+    fraction: float | dict = 0.0,
+    wrap_to: dict | None = None,
+) -> dict:
+    """The generator's class table; ``fraction`` is one start for all or one per class,
+    ``wrap_to`` per class the item reading goes on at after the end of its pool."""
     return {
         name: {
             "pool": f"{CORPUS_IN_GEN}/{value['pool']}", "weight": value.get("weight", 1.0),
-            "where": value.get("where"), "offset": offset, "offsetFraction": fraction,
+            "where": value.get("where"), "offset": offset,
+            "offsetFraction": fraction[name] if isinstance(fraction, dict) else fraction,
+            "wrapTo": (wrap_to or {}).get(name, 0),
         }
         for name, value in classes.items()
     }  # fmt: skip
+
+
+REPLAY_NOTED = (
+    0.01  # A phase with more than this share of replayed requests is flagged.
+)
+_POOL_INDEX: dict = {}
+
+
+class PoolLedger:
+    """Which pool requests one API process has been sent.
+
+    A server that caches answers serves a request it has seen before for less than real
+    traffic costs. The pools are read in file order, so the ledger gives every phase a
+    start on requests this API process has not been sent yet (``start``), and counts
+    exactly how many requests of a phase it had been sent before (``record``): by an
+    earlier phase, or by the phase itself once it has read a whole pool. ``reset`` when
+    the API process is replaced. Classes that filter one pool file (``where``) are tracked
+    by the file's lines, so a plan sent in the mix is known to the journeys ladder too.
+    """
+
+    def __init__(self, corpus: Path, service_count: int, reps: int):
+        self.corpus, self.service_count, self.reps = corpus, service_count, max(reps, 1)
+        self.seen: dict[str, bytearray] = {}
+        self.frontier: dict[str, float] = {}
+        self.service_end: dict[str, int] = {}
+
+    def reset(self) -> None:
+        self.seen.clear()
+        self.frontier.clear()
+        self.service_end.clear()
+
+    def wrap_to(self, classes: dict) -> dict:
+        """Per class how many of its leading requests the service phase read: after the
+        end of the pool a phase goes on behind them, so they are not sent a third time."""
+        out = {}
+        for name, value in classes.items():
+            kept = self.lines(value)[0]
+            lead = bisect.bisect_left(kept, self.service_end.get(value["pool"], 0))
+            out[name] = lead if lead < len(kept) else 0
+        return out
+
+    def lines(self, value: dict) -> tuple[list[int], int]:
+        """Line numbers (among non-empty lines) of a class's requests, and the file's count."""
+        key = (
+            str(self.corpus / value["pool"]),
+            json.dumps(value.get("where"), sort_keys=True),
+        )
+        if key not in _POOL_INDEX:
+            rows = [
+                json.loads(line)
+                for line in Path(key[0]).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            kept = [
+                i for i, row in enumerate(rows) if _matches(row, value.get("where"))
+            ]
+            _POOL_INDEX[key] = (kept, len(rows))
+        return _POOL_INDEX[key]
+
+    def start(self, classes: dict, rep: int) -> dict:
+        """Per class the share of its pool to start at (the generator's ``offsetFraction``).
+
+        The first phase of an API process starts after the service requests, moved on by
+        the repetition's share of the rest of the pool (the same place for both sources of
+        a pair). Every later phase starts each class at its longest stretch of requests
+        this process has not been sent (classes that filter one file read it to different
+        depths), and reading passes over the service requests (``wrap_to``): nothing is
+        sent twice while a class still has unsent requests ahead of it.
+        """
+        out, lead = {}, self.wrap_to(classes)
+        for name, value in classes.items():
+            kept = self.lines(value)[0]
+            size = max(len(kept), 1)
+            if value["pool"] not in self.frontier:
+                served = lead[name] / size
+                out[name] = (served + (rep - 1) / self.reps * (1 - served)) % 1.0
+                continue
+            at = self._unsent(kept, self.seen.get(value["pool"]), lead[name])
+            # the middle of the item: the generator truncates share * size to an index
+            out[name] = (
+                self.frontier[value["pool"]] if at is None else (at + 0.5) / size
+            )
+        return out
+
+    @staticmethod
+    def _unsent(kept: list[int], seen: bytearray | None, lead: int) -> int | None:
+        """Where the longest stretch of unsent requests of a class begins, in the order the
+        generator reads (after the end: on at ``lead``); None when all have been sent."""
+        if seen is None or not kept:
+            return lead if kept else None
+        order = list(range(lead, len(kept))) or list(range(len(kept)))
+        flags = [seen[kept[index]] for index in order]
+        if all(flags):
+            return None
+        if not any(flags):
+            return order[0]
+        first_sent = flags.index(1)  # turn the ring so that it starts on a sent request
+        ring = order[first_sent:] + order[:first_sent]
+        flags = flags[first_sent:] + flags[:first_sent]
+        best, best_at, run, run_at = 0, ring[0], 0, ring[0]
+        for index, flag in zip(ring, flags):
+            if flag:
+                run = 0
+                continue
+            if run == 0:
+                run_at = index
+            run += 1
+            if run > best:
+                best, best_at = run, run_at
+        return best_at
+
+    def service(self, value: dict, count: int) -> None:
+        """The service phase read the first ``count`` requests of a class (twice)."""
+        kept, total = self.lines(value)
+        seen = self.seen.setdefault(value["pool"], bytearray(total))
+        for line in kept[:count]:
+            seen[line] = 1
+        if kept[:count]:
+            self.service_end[value["pool"]] = max(
+                self.service_end.get(value["pool"], 0), kept[:count][-1] + 1
+            )
+
+    def record(self, classes: dict, result: dict) -> dict:
+        """Mark what a generator run sent; how much of it this API process had seen."""
+        by_class, taken_all, replayed_all = {}, 0, 0
+        starts, taken = result.get("cursorStart") or {}, result.get("taken") or {}
+        furthest: dict[str, tuple[float, float]] = {}
+        lead = self.wrap_to(classes)
+        mismatch: list[str] = []
+        for name, value in classes.items():
+            kept, total = self.lines(value)
+            size, count = len(kept), int(taken.get(name, 0))
+            if size < 10 or name not in starts:
+                continue  # a pool of a few fixed requests (status) is a repeat by design
+            seen = self.seen.setdefault(value["pool"], bytearray(total))
+            replayed, at = 0, starts[name] % size
+            for _ in range(count):  # the generator's own order: see Session._take
+                replayed += seen[kept[at]]
+                seen[kept[at]] = 1
+                at = at + 1 if at + 1 < size else lead[name]
+            # Where this phase stopped, as a share of the pool: classes that filter one
+            # file each stop somewhere; the one that read the largest share decides.
+            if count / size > furthest.get(value["pool"], (0.0, 0.0))[0]:
+                furthest[value["pool"]] = (count / size, at / size)
+            by_class[name] = {"poolItems": size, "taken": count, "replayed": replayed}
+            ends = result.get("cursorEnd") or {}
+            if name in ends and ends[name] != at:
+                # the generator stopped somewhere else than this count says: not exact
+                by_class[name]["generatorStoppedAt"] = ends[name]
+                by_class[name]["ledgerStoppedAt"] = at
+                mismatch.append(name)
+            taken_all += count
+            replayed_all += replayed
+        for pool, (_, stopped) in furthest.items():
+            self.frontier[pool] = stopped
+        return {
+            "taken": taken_all, "replayed": replayed_all,
+            "replayedShare": round(replayed_all / taken_all, 4) if taken_all else 0.0,
+            "classes": by_class,
+            "ledgerDisagreesWithGenerator": mismatch,
+            "definition": "replayed: requests this API process had already been sent since "
+                          "it started (by an earlier phase, or by this one after reading a "
+                          "whole pool); pools of fewer than 10 requests are not counted",
+        }  # fmt: skip
+
+
+def merge_pool_use(first: dict | None, more: dict) -> dict:
+    if not first:
+        return more
+    out = dict(more)
+    classes = {name: dict(block) for name, block in first["classes"].items()}
+    for name, block in more["classes"].items():
+        if name in classes:
+            classes[name]["taken"] += block["taken"]
+            classes[name]["replayed"] += block["replayed"]
+        else:
+            classes[name] = dict(block)
+    out["classes"] = classes
+    out["ledgerDisagreesWithGenerator"] = sorted(
+        set(first.get("ledgerDisagreesWithGenerator") or [])
+        | set(more.get("ledgerDisagreesWithGenerator") or [])
+    )
+    out["taken"] = first["taken"] + more["taken"]
+    out["replayed"] = first["replayed"] + more["replayed"]
+    out["replayedShare"] = (
+        round(out["replayed"] / out["taken"], 4) if out["taken"] else 0.0
+    )
+    return out
 
 
 def parse_bounds(text: str) -> dict:
@@ -240,6 +438,7 @@ class Runner:
             log_stem,
         )
         self.api_started = time.time()
+        self.ledger = PoolLedger(self.corpus, args.service_count, args.reps)
         self.watch_item = first_item(self.corpus / "pools/journeys.jsonl")
 
     # -- liveness of the API between phases ------------------------------------------------
@@ -411,6 +610,7 @@ class Runner:
         entry = {"atUtc": utc(), "reason": reason, "openFdsBefore": self.open_fds()}
         self.state = perf_stack.api_swap(self.stack, self.src, verify=False)
         self.api_started = time.time()
+        self.ledger.reset()  # a new process has seen nothing
         entry["apiReadyS"] = self.state["restart"].get("apiReadyS")
         self.record.setdefault("restarts", []).append(entry)
         return entry
@@ -606,6 +806,7 @@ class Runner:
                 "passes": rows,
                 "server": result["server"]["classes"].get(name),
             }
+            self.ledger.service(value, count)
             unique, again = rows
             for row in rows:
                 row["okShare"] = round(
@@ -648,7 +849,9 @@ class Runner:
             "mode": "ladder", "label": label, "start": start, "growth": growth,
             "resolution": args.resolution, "maxSteps": args.max_steps, "warmupS": args.warmup,
             "durationS": args.step_seconds, "seed": args.seed + rep, "slo": self.slo(),
-            "classes": gen_classes(classes, args.service_count, (rep - 1) / max(args.reps, 1)),
+            "classes": gen_classes(
+                classes, 0, self.ledger.start(classes, rep), self.ledger.wrap_to(classes)
+            ),
             "recoveryWatch": self.watch(args.recover_seconds),
         }  # fmt: skip
         timeout = (
@@ -663,6 +866,7 @@ class Runner:
             + 120
         )
         result = self.generate(spec, timeout=timeout)
+        pool_use = self.ledger.record(classes, result)
         interruptions: list = []
         while result.get("stoppedBy") and len(interruptions) < 3:
             # The API stopped answering after a step. Check it (a wedged one is restarted
@@ -675,6 +879,12 @@ class Runner:
                  "wedged": check.get("wedged"), "restarted": "restart" in check}
             )  # fmt: skip
             spec["cgroups"] = self.state["cgroups"]  # a restarted API has a new cgroup
+            spec["classes"] = gen_classes(
+                classes,
+                0,
+                self.ledger.start(classes, rep),
+                self.ledger.wrap_to(classes),
+            )
             more = self.generate(
                 spec
                 | {
@@ -684,6 +894,7 @@ class Runner:
                 },
                 timeout=timeout,
             )  # fmt: skip
+            pool_use = merge_pool_use(pool_use, self.ledger.record(classes, more))
             if more["maxSustainableRps"] == result["maxSustainableRps"]:
                 more["atMax"] = result["atMax"]
             if not more["steps"]:
@@ -694,6 +905,7 @@ class Runner:
             )
             result = more
         result["interruptions"] = interruptions
+        result["poolUse"] = pool_use
         self.health(label)
         ok_rates = [
             step["offeredRps"] for step in result["steps"]
@@ -714,7 +926,8 @@ class Runner:
         say(
             f"  ladder {label}: max sustainable {result['maxSustainableRps']:.1f} rps "
             f"(first failing {result['firstFailingRps']}), {len(result['steps'])} steps, "
-            f"valid={result['valid']}"
+            f"valid={result['valid']}, {pool_use['taken']} requests, "
+            f"{pool_use['replayedShare']:.1%} replayed"
         )
         return result
 
@@ -726,17 +939,21 @@ class Runner:
             "mode": "open", "label": label, "rps": rps, "warmupS": args.warmup,
             "durationS": seconds, "seed": args.seed + 100 + rep, "sliceS": 30,
             "sampleIntervalS": 5, "slo": self.slo(),
-            "classes": gen_classes(classes, args.service_count, 0.5),
+            "classes": gen_classes(
+                classes, 0, self.ledger.start(classes, rep), self.ledger.wrap_to(classes)
+            ),
         } | extra  # fmt: skip
         result = self.generate(
             spec, timeout=seconds + args.warmup + args.timeout + 180, join=True
         )
+        result["poolUse"] = self.ledger.record(classes, result)
         overall = result["overall"]
         say(
             f"  {label} at {rps:.1f} rps: p50 {overall['latencyMs'].get('p50')} p99 "
             f"{overall['latencyMs'].get('p99')} ms, statuses {overall['statuses']}, readyz "
             f"failures {result['probes'].get('readyz', {}).get('failures')}, healthz max "
-            f"{result['probes'].get('healthz', {}).get('ms', {}).get('max')} ms"
+            f"{result['probes'].get('healthz', {}).get('ms', {}).get('max')} ms, "
+            f"{result['poolUse']['replayedShare']:.1%} replayed"
             + (
                 f", recovery {recovery_text(result['recovery'])}"
                 if "recovery" in result
@@ -972,8 +1189,35 @@ def summarize(evidence: dict) -> dict:
                     total[cls] = total.get(cls, 0) + (block.get("poolWraps") or 0)
             for cls, count in total.items():
                 wraps[cls] = max(wraps.get(cls, 0), count)
-        item["poolWrapsMax"] = {cls: count for cls, count in wraps.items() if count}
-        item["requestsRepeated"] = bool(item["poolWrapsMax"])
+        uses = [result["poolUse"] for result in results if result.get("poolUse")]
+        if uses:
+            # Exact: the share of a ladder's requests its API process had been sent before.
+            item["replayedShareByRepetition"] = [use["replayedShare"] for use in uses]
+            item["replayedShareMax"] = max(item["replayedShareByRepetition"])
+            item["requestsTakenMax"] = max(use["taken"] for use in uses)
+            worst: dict[str, float] = {}
+            for use in uses:
+                for cls, block in use["classes"].items():
+                    if block["replayed"]:
+                        share = round(block["replayed"] / max(block["taken"], 1), 4)
+                        worst[cls] = max(worst.get(cls, 0.0), share)
+            item["replayedShareByClassMax"] = worst
+            item["poolNeededByClassMax"] = {
+                cls: max(
+                    use["classes"][cls]["taken"]
+                    for use in uses
+                    if cls in use["classes"]
+                )
+                for cls in sorted({c for use in uses for c in use["classes"]})
+            }
+            item["requestsRepeated"] = item["replayedShareMax"] > REPLAY_NOTED
+            # False: the generator stopped elsewhere in a pool than the count predicts
+            item["replayCountExact"] = not any(
+                use.get("ledgerDisagreesWithGenerator") for use in uses
+            )
+        else:  # evidence written before the ledger: end-of-file crossings only
+            item["poolWrapsMax"] = {cls: count for cls, count in wraps.items() if count}
+            item["requestsRepeated"] = bool(item["poolWrapsMax"])
         out["maxSustainableRps"][name] = item
     primary = next(
         (name for name in out["maxSustainableRps"] if name.startswith("mix:")), None
@@ -1182,6 +1426,7 @@ def fixed_summary(result: dict) -> dict:
     readyz = probes.get("readyz", {})
     return {
         "memory": result.get("memory"),
+        "replayedShare": (result.get("poolUse") or {}).get("replayedShare"),
         "recovery": recovery_text(result.get("recovery")),
         "wedgedAfter": bool((result.get("healthAfter") or {}).get("wedged")),
         "offeredRps": result["offeredRps"],
@@ -1272,7 +1517,7 @@ def main() -> int:
     parser.add_argument("--tree-b", help="the same for source B")
     parser.add_argument("--label-b")
     parser.add_argument("--src-b", help="source B, interleaved with A")
-    parser.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v1")
+    parser.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v2")
     parser.add_argument("--out", default="C:/ot/perf/harness/evidence")
     parser.add_argument("--stack", default="h1")
     parser.add_argument(
@@ -1412,7 +1657,7 @@ def main() -> int:
         cpus = perf_stack.parse_cpus(args.cpu)
         cfg = {
             "stack": args.stack, "src": sides[0]["src"], "cpuset": args.cpu,
-            "gen_cpuset": args.gen_cpus or f"{max(cpus) + 1}-{max(cpus) + 2}",
+            "gen_cpuset": args.gen_cpus or perf_stack.default_gen_cpus(cpus),
             "cpu_quota": args.cpu_quota, "port_base": args.port_base,
             "generation_volume": "ot-perf-dev-generation", "base_image": args.image,
             "now": args.now, "rate_limit": args.rate_limit, "motis_memory": args.motis_memory,

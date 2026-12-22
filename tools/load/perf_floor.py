@@ -22,7 +22,7 @@ CPU, same limits):
 
     uv run --project services/api --locked python tools/load/perf_floor.py run \
         --stack h1 --src C:/ot/perf/base/services/api/src \
-        --corpus C:/ot/perf/harness/corpus/v1 --out C:/ot/perf/harness/evidence \
+        --corpus C:/ot/perf/harness/corpus/v2 --out C:/ot/perf/harness/evidence \
         [--classes journeys,departures,nearby,trips,places] [--count 150] [--ladder] \
         [--mix session] [--mix-only]
     python tools/load/perf_floor.py compare floor-a.json floor-b.json
@@ -540,7 +540,7 @@ def main() -> int:
         "--tree", help="checkout or export: its own image, as perf_run --tree"
     )
     one.add_argument("--label", default="base")
-    one.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v1")
+    one.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v2")
     one.add_argument("--out", default="C:/ot/perf/harness/evidence")
     one.add_argument("--classes", default=DEFAULT_CLASSES)
     one.add_argument("--count", type=int, default=150)

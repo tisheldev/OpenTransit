@@ -5,10 +5,10 @@ with a pinned clock, it writes request lists in ``golden.py``'s JSON-lines forma
 
     uv run --project services/api --locked python tools/load/corpus.py build \
         --generation C:/ot/generations/20261114 --api http://127.0.0.1:8600 \
-        --out C:/ot/perf/harness/corpus/v1 [--seed N] [--golden-size 3000] [--pool-scale 1.0]
+        --out C:/ot/perf/harness/corpus/v2 [--seed N] [--golden-size 3000] [--pool-scale 1.0]
     uv run --project services/api --locked python tools/load/corpus.py compare DIR_A DIR_B
     uv run --project services/api --locked python tools/load/corpus.py hubs \
-        --generation C:/ot/generations/20261114 --out C:/ot/perf/harness/corpus/v1/pools-hubs/hubs.jsonl
+        --generation C:/ot/generations/20261114 --out C:/ot/perf/harness/corpus/v2/pools-hubs/hubs.jsonl
 
 ``build`` refuses to overwrite an output directory. The same seed, generation and baseline
 answers give byte-identical files (``compare`` checks two builds by SHA-256); only

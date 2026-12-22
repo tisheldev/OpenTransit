@@ -1100,6 +1100,10 @@ class Session:
         self.spec = spec
         self.names, self.targets, self.catalog, self.pool_info = load_catalog(spec)
         self.cursor = {name: self._offset(i) for i, name in enumerate(self.names)}
+        # Where each class started in its pool and how many items were taken from there (in
+        # order, wrapping): with these the caller knows exactly which requests were sent.
+        self.cursor_start = dict(self.cursor)
+        self.taken = dict.fromkeys(self.names, 0)
         self.random = random.Random(spec.get("seed", 1))
         self.cgroups = Cgroups(spec.get("cgroups"))
         probe_target = spec["targets"].get(spec.get("probeTarget", self.targets[0]))
@@ -1177,9 +1181,13 @@ class Session:
         index = self.cursor[name]
         following = index + 1
         if following >= len(self.catalog[cls]):
-            following = 0
+            # After the end of a pool reading goes on at ``wrapTo`` (default: the start):
+            # the caller names the leading items this server was sent by another phase.
+            following = int(self.spec["classes"][name].get("wrapTo") or 0)
+            following = following if following < len(self.catalog[cls]) else 0
             wraps[name] = wraps.get(name, 0) + 1
         self.cursor[name] = following
+        self.taken[name] += 1
         return index
 
     # phases ----------------------------------------------------------------------------
@@ -1645,6 +1653,8 @@ class Session:
             if self.raw is not None:
                 self.raw.close()
         result["pools"] = self.pool_info
+        result["cursorStart"] = self.cursor_start
+        result["taken"] = dict(self.taken)
         result["cursorEnd"] = dict(self.cursor)
         result["startedUtc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))
         result["wallSeconds"] = round(time.time() - started, 1)

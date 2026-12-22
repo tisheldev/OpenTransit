@@ -34,12 +34,20 @@ Typical session (Git Bash, repository root; Python through the API project's env
 ```sh
 PY="uv run --project services/api --locked python"
 G=C:/ot/generations/20261114           # prepared generation (read-only)
-C=C:/ot/perf/harness/corpus/v1         # request corpus
+C=C:/ot/perf/harness/corpus/v2         # request corpus
 E=C:/ot/perf/harness/evidence          # evidence directory (files are never overwritten)
 
-# once per generation: the request corpus (needs a serving, otherwise idle API for that
-# generation; --pool-scale 1.0 is the full size and takes hours, 0.05 a few minutes)
-$PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out $C --pool-scale 0.05
+# once per generation: the request corpus, validated against baseline APIs that nothing
+# else uses (here three private one-CPU stacks of the baseline tree; --pool-scale 0.5 took
+# about an hour with three, 0.05 a few minutes with one). The guard looks at the baselines
+# after every 100 validated units per instance and restarts and re-validates on a wedge or kill.
+for n in 2 3 4; do $PY tools/load/perf_stack.py up --stack hc$n --cpu $n --gen-cpus 7 \
+    --port-base 87${n}0 --image <baseline tree image> --src $B/services/api/src \
+    --api-memory 1g --allow-shared-cpu; done
+$PY tools/load/corpus.py build --generation $G --out $C --pool-scale 0.5 --max-workers 2 \
+    --api http://127.0.0.1:8720,http://127.0.0.1:8730,http://127.0.0.1:8740 \
+    --guard-every 100 --guard-container ot-perf-hc2-api,ot-perf-hc3-api,ot-perf-hc4-api \
+    --guard-restart "docker restart ot-perf-hc2-api ot-perf-hc3-api ot-perf-hc4-api"
 # the stop-screen board at the 100 busiest stops as a class of its own (no API needed)
 $PY tools/load/corpus.py hubs --generation $G --out $C/pools-hubs/hubs.jsonl
 
@@ -48,13 +56,13 @@ B=C:/ot/perf/harness/trees/c925b2a     # baseline
 $PY tools/load/perf_stack.py export --commit c925b2a --out $B
 
 # baseline alone, all phases, three repetitions
-$PY tools/load/perf_run.py --label base --tree $B --corpus $C --out $E --cpu 2 --gen-cpus 3-4
+$PY tools/load/perf_run.py --label base --tree $B --corpus $C --out $E --cpu 2 --gen-cpus 4-5
 
 # baseline against a candidate (this checkout), interleaved on the same warm engines;
 # --overload-reps 5 repeats overload and its recovery in every repetition so they pair
 # (class ladders, soak and the hub ladder stay in the first --once-reps repetitions)
 $PY tools/load/perf_run.py --label base --tree $B --label-b cand --tree-b . \
-    --corpus $C --out $E --cpu 2 --gen-cpus 3-4 --reps 5 --overload-reps 5
+    --corpus $C --out $E --cpu 2 --gen-cpus 4-5 --reps 5 --overload-reps 5
 # a stack left by --keep-stack is used again with --reuse-stack, or removed first:
 $PY tools/load/perf_stack.py down --stack h1 --volumes --images
 
@@ -120,9 +128,10 @@ An engine-floor file (`kind: ot-perf-engine-floor`) has per class `engineAlone`,
 `fullStack` (first pass after a restart: nothing cached), `fullStackRepeat` and `ratios`;
 with `--mix`, `sessionMix.ceilingSessionRps` is the session rate at which the engines
 alone reach their limit on this task shape: the ceiling for any API change that sends the
-engines the same calls (one that sends fewer or cheaper calls can pass it). A ladder over
-a pool smaller than what its steps send repeats requests (`poolWraps`); for a class the
-API caches, such as place searches, its full-stack rate is then the rate of cache hits.
+engines the same calls (one that sends fewer or cheaper calls can pass it). A floor ladder over
+a pool smaller than what its steps send repeats requests (`poolWraps` counts the times
+the end of the pool was passed); for a class the API caches, such as place searches, its
+full-stack rate is then the rate of cache hits.
 
 Order within a repetition: golden, service table, mix ladders, class ladders, soak,
 overload (last of these: the phase most likely to damage the API), then the hub block on
@@ -148,11 +157,40 @@ Validity and noise, enforced or recorded by the tools:
 - Docker Desktop runs in a virtual machine whose CPUs the Windows host schedules: pauses
   of tens of milliseconds happen and cannot be pinned away. They bound how stable p99 and
   maxima can be; medians, p95 and CPU per request are the stable numbers.
-- A ladder that sends more requests than its pools hold repeats requests
-  (`requestsRepeated`, `poolWrapsMax`; `perf_compare.py` lists them). Against a server
-  that caches answers, repeats are cheaper than real traffic, so that rate is an upper
-  bound: the 5% corpus is too small for a fast candidate, build a larger one
-  (`corpus.py build --pool-scale 1.0`) before quoting its mixed rate.
+- CPU pairs. The VM's kernel reports its CPUs as pairs sharing a core (0-1, 2-3, 4-5, ...;
+  `host.cpuTopology` in every evidence file). The generator's default cpuset is the next
+  whole pair after the measured one, and `up` refuses a generator or a foreign container
+  on the other CPU of the measured pair (`reps[*].neighbours` records both), so that CPU
+  stays idle: `--cpu 2 --gen-cpus 4-5` leaves 3 free. On this host that pairing is
+  nominal: Hyper-V runs the root scheduler here (`host.hypervisorScheduler`, type 4), so
+  Windows places each virtual CPU on any host CPU, and `perf_stack.py siblings --cpu 2
+  --others 3,4,7` measured the timed loop on CPU 2 no slower with CPU 3 busy than with
+  CPU 4 or 7 busy (all within the 5% the loop varies by itself). Pinning inside the VM
+  therefore cannot reserve a physical core; what protects a run is a host with far fewer
+  busy threads than cores, and the calibration loop before every repetition, which shows
+  a slow or shared core as a longer loop time.
+- Replayed requests. Every pool is read in file order. The first ladder of an API process
+  starts behind the service requests, moved on by the repetition's share of the rest of
+  the pool (the same place for both sources of a pair); every later phase starts each
+  class at its longest stretch of requests that process has not been sent, and reading
+  passes over the service requests at the end of a pool. Each ladder and fixed-rate result
+  has `poolUse`: per class the requests taken and how many of them that API process had
+  already been sent since it started (`replayed`: exact, by file line, so a plan sent in
+  the mix counts for the journeys ladder too; `replayCountExact` is false if the
+  generator stopped elsewhere than the count predicts). Against a server that caches
+  answers, replayed requests are cheaper than real traffic, so a run with a noticeable
+  `replayedShare` is an upper bound; the summary flags ladders above 1%
+  (`requestsRepeated`, `replayedShareMax`, `poolNeededByClassMax`: the requests of each
+  class that ladder took) and `perf_compare.py` lists them with fixed-rate runs. A pool is
+  used up by everything one API process is sent in a repetition, not by one ladder: class
+  ladders of light endpoints send far more requests than any pool holds and are cache-hit
+  rates by nature, a long soak reads every pool several times, and the hub ladder replays
+  the 100 hub boards the service pass has just read.
+- Corpus v1 (`--pool-scale 0.05`) and v2 (0.5) are different workloads, not a prefix of
+  one another: v1 was validated on a baseline that could not answer 91 of the 100 busiest
+  stops' boards in time and so has almost no board of a busy stop (0.7% of boards from
+  the busiest stratum instead of the intended 35%); v2 has 29.7%. Rates measured on the
+  two are not comparable.
 - Latency does not warn of memory exhaustion: a process can answer at a flat latency until
   the kernel kills it. A memory statement needs the long soak or the sweep above; the
   default three-minute soaks only show that the series is being recorded. The 5% corpus

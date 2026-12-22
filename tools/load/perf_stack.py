@@ -45,6 +45,7 @@ State is written to ``<state-dir>/<stack>.json`` for ``perf_run.py``.
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -374,10 +375,64 @@ def build_source_image(src: Path, base: str) -> dict:
 # --------------------------------------------------------------------------- containers
 
 
+_TOPOLOGY: dict | None = None
+
+
+def cpu_topology() -> dict:
+    """Which logical CPUs of the Docker VM share a core, as the VM's kernel reports it.
+
+    Two logical CPUs of one core share its execution resources: a busy one slows the other
+    (measured here with ``perf_stack.py siblings``), so nothing may run on the sibling of a
+    measurement CPU. The VM's numbering is virtual: it says which of its CPUs the
+    hypervisor schedules as hyperthreads of one core, not which host core that is.
+    """
+    global _TOPOLOGY
+    if _TOPOLOGY is None:
+        proc = docker(
+            "run", "--rm", "--network", "none", "alpine:3.20", "sh", "-c",
+            "for c in /sys/devices/system/cpu/cpu[0-9]*; do "
+            'echo "${c##*cpu} $(cat $c/topology/thread_siblings_list 2>/dev/null)"; done',
+            check=False,
+        )  # fmt: skip
+        siblings = {}
+        for line in proc.stdout.splitlines():
+            cpu, _, listed = line.partition(" ")
+            if cpu.isdigit():
+                siblings[int(cpu)] = (
+                    sorted(parse_cpus(listed)) if listed else [int(cpu)]
+                )
+        cores = sorted({tuple(group) for group in siblings.values()})
+        _TOPOLOGY = {
+            "source": "thread_siblings_list of the Docker VM's kernel",
+            "cores": [list(group) for group in cores],
+            "smt": any(len(group) > 1 for group in cores),
+            "siblingsOf": {str(cpu): group for cpu, group in sorted(siblings.items())},
+        }
+    return _TOPOLOGY
+
+
+def same_core(cpus: list[int]) -> set[int]:
+    """The given CPUs and every CPU sharing a core with one of them."""
+    siblings = cpu_topology()["siblingsOf"]
+    return {other for cpu in cpus for other in siblings.get(str(cpu), [cpu])} | set(
+        cpus
+    )
+
+
+def default_gen_cpus(cpus: list[int]) -> str:
+    """The first whole core after the measured core(s): the generator's default cpuset."""
+    taken = same_core(cpus)
+    for group in cpu_topology()["cores"]:
+        if min(group) > max(taken):
+            return ",".join(str(cpu) for cpu in group)
+    return f"{max(taken) + 1}-{max(taken) + 2}"
+
+
 def check_cpus(
     stack: str, cpus: list[int], gen_cpus: list[int], allow_shared: bool
 ) -> dict:
-    """Fail when a container outside this stack is pinned to a measurement CPU."""
+    """Fail when a container outside this stack is pinned to a measurement CPU, or when
+    the generator or another container is pinned to a CPU on the same core as one."""
     ids = docker("ps", "-q").stdout.split()
     rows = (
         docker(
@@ -387,7 +442,8 @@ def check_cpus(
         else []
     )
     own = set(names(stack).values())
-    clash, unpinned, on_generator = [], [], []
+    clash, unpinned, on_generator, on_sibling = [], [], [], []
+    siblings = same_core(cpus) - set(cpus)
     for row in rows:
         name, _, cpuset = row.partition("|")
         name = name.lstrip("/")
@@ -397,6 +453,8 @@ def check_cpus(
             unpinned.append(name)
         elif set(parse_cpus(cpuset)) & set(cpus):
             clash.append(f"{name} ({cpuset})")
+        elif set(parse_cpus(cpuset)) & siblings:
+            on_sibling.append(f"{name} ({cpuset})")
         elif set(parse_cpus(cpuset)) & set(gen_cpus):
             on_generator.append(f"{name} ({cpuset})")
     if clash and not allow_shared:
@@ -404,8 +462,20 @@ def check_cpus(
             f"containers pinned to measurement CPU(s) {cpus}: {', '.join(clash)}. "
             "Stop them, choose another --cpu, or pass --allow-shared-cpu for a shakedown."
         )
+    generator_on_core = sorted(set(gen_cpus) & siblings)
+    if (generator_on_core or on_sibling) and not allow_shared:
+        raise SystemExit(
+            f"CPU(s) {sorted(siblings)} share a core with measurement CPU(s) {cpus} and "
+            f"must stay idle, but the generator is on {generator_on_core} and these "
+            f"containers are pinned there: {on_sibling}. Choose --gen-cpus on another core "
+            f"(default {default_gen_cpus(cpus)}), stop them, or pass --allow-shared-cpu "
+            "for a shakedown."
+        )
     return {
         "pinnedToMeasurementCpus": clash,
+        "sameCoreAsMeasurementCpus": sorted(siblings),
+        "generatorCpusOnMeasuredCore": generator_on_core,
+        "pinnedToSameCoreAsMeasurementCpus": on_sibling,
         "pinnedToGeneratorCpus": on_generator,
         "unpinnedContainers": sorted(unpinned),
         "note": "unpinned containers may be scheduled on any CPU; perf_load reports what "
@@ -657,6 +727,69 @@ def calibrate(cpus: str, image: str = "ot-perf-api:base") -> dict:
     return json.loads(proc.stdout)
 
 
+HYPERVISOR_SCHEDULERS = {
+    1: "classic, SMT disabled",
+    2: "classic",
+    3: "core: sibling virtual CPUs share one host core",
+    4: "root: the Windows scheduler places every virtual CPU on any host CPU",
+}
+
+
+def hypervisor_scheduler() -> dict | None:
+    """The Hyper-V scheduler type of a Windows host (it decides whether the VM's CPU
+    numbering means anything for host cores), or None where it cannot be read."""
+    if sys.platform != "win32":
+        return None
+    query = (
+        "(Get-WinEvent -FilterHashtable @{ProviderName="
+        "'Microsoft-Windows-Hyper-V-Hypervisor'; ID=2} -MaxEvents 1).Message"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", query],
+            capture_output=True, text=True, timeout=60, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"0x([0-9a-fA-F]+)", proc.stdout)
+    if not found:
+        return None
+    kind = int(found.group(1), 16)
+    return {"type": kind, "meaning": HYPERVISOR_SCHEDULERS.get(kind)}
+
+
+def measure_siblings(cpu: str, others: str, image: str, rounds: int = 3) -> dict:
+    """The calibration loop on ``cpu`` alone and with each of ``others`` kept busy: whether
+    two logical CPUs share a core is what the slowdown shows, whatever the VM reports."""
+    busy_name = "ot-perf-siblings-busy"
+    out = {"cpu": cpu, "reported": cpu_topology()["siblingsOf"].get(cpu), "rounds": rounds,
+           "alone": [], "withBusy": {}}  # fmt: skip
+
+    def loop() -> float:
+        return calibrate(cpu, image)["pythonLoopMs"]["min"]
+
+    for _ in range(rounds):
+        out["alone"].append(loop())
+        for other in parse_cpus(others):
+            docker("rm", "-f", busy_name, check=False)
+            docker(
+                "run", "--detach", "--name", busy_name, "--network", "none",
+                "--cpuset-cpus", str(other), image, "/app/.venv/bin/python", "-c",
+                "while True: pass",
+            )  # fmt: skip
+            try:
+                time.sleep(1.0)
+                out["withBusy"].setdefault(str(other), []).append(loop())
+            finally:
+                docker("rm", "-f", busy_name, check=False)
+    base = min(out["alone"])
+    out["slowdown"] = {
+        other: round(min(values) / base, 3) for other, values in out["withBusy"].items()
+    }
+    out["note"] = "slowdown: best loop time with that CPU busy / best loop time alone"
+    return out
+
+
 def host_facts() -> dict:
     info = json.loads(docker("info", "-f", "{{json .}}").stdout)
     facts = {
@@ -673,6 +806,8 @@ def host_facts() -> dict:
         check=False,
     )  # fmt: skip
     facts["cpuModel"] = proc.stdout.strip() or None
+    facts["cpuTopology"] = cpu_topology()
+    facts["hypervisorScheduler"] = hypervisor_scheduler()
     return facts
 
 
@@ -795,7 +930,9 @@ def main() -> int:
     shape(up)
     up.add_argument("--src", required=True, help="a services/api/src directory")
     up.add_argument("--cpu", default="2", help="measurement cpuset, e.g. 2 or 2,3")
-    up.add_argument("--gen-cpus", help="generator cpuset (default: the next two CPUs)")
+    up.add_argument(
+        "--gen-cpus", help="generator cpuset (default: the next whole core)"
+    )
     up.add_argument("--cpu-quota", type=float, help="task-wide CPU quota, e.g. 0.5")
     up.add_argument(
         "--port-base", type=int, default=8700, help="host ports base (API), +1 MOTIS"
@@ -838,6 +975,13 @@ def main() -> int:
     export.add_argument("--out", required=True, type=Path)
     image = sub.add_parser("image", help="build (or find) the API image of a tree")
     image.add_argument("--tree", required=True, type=Path)
+    sib = sub.add_parser(
+        "siblings", help="measure how much a busy CPU slows the loop on another"
+    )
+    sib.add_argument("--cpu", required=True, help="the CPU that runs the timed loop")
+    sib.add_argument("--others", required=True, help="CPUs to keep busy, one at a time")
+    sib.add_argument("--image", default="ot-perf-api:base")
+    sib.add_argument("--rounds", type=int, default=3)
     cal = sub.add_parser("calibrate")
     cal.add_argument("--cpu", default="2")
 
@@ -846,7 +990,7 @@ def main() -> int:
         cpus = parse_cpus(args.cpu)
         cfg = {
             "stack": args.stack, "src": args.src, "cpuset": args.cpu,
-            "gen_cpuset": args.gen_cpus or f"{max(cpus) + 1}-{max(cpus) + 2}",
+            "gen_cpuset": args.gen_cpus or default_gen_cpus(cpus),
             "cpu_quota": args.cpu_quota, "port_base": args.port_base,
             "generation_volume": args.generation_volume, "base_image": args.image,
             "now": args.now, "rate_limit": args.rate_limit, "motis_memory": args.motis_memory,
@@ -875,6 +1019,13 @@ def main() -> int:
         print(json.dumps(export_tree(args.commit, args.out), indent=1))
     elif args.cmd == "image":
         print(json.dumps(build_tree_image(args.tree), indent=1))
+    elif args.cmd == "siblings":
+        print(
+            json.dumps(
+                measure_siblings(args.cpu, args.others, args.image, args.rounds),
+                indent=1,
+            )
+        )
     elif args.cmd == "calibrate":
         print(json.dumps(calibrate(args.cpu), indent=1))
     return 0
