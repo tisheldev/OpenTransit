@@ -202,6 +202,8 @@ def test_image_limits_the_allocator_arenas_and_connections_keep_a_small_page_cac
     dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
     text = dockerfile.read_text(encoding="utf-8")
     assert re.search(r"^ENV MALLOC_ARENA_MAX=2$", text, re.MULTILINE)
+    assert re.search(r"^ENV MALLOC_MMAP_THRESHOLD_=131072$", text, re.MULTILINE)
+    assert re.search(r"^ENV MALLOC_TRIM_THRESHOLD_=131072$", text, re.MULTILINE)
     # Per connection, and a request thread may hold its own: 2 MiB each, not 16.
     assert reference_module.CONNECTION_CACHE_KIB == 2 * 1024
     assert reference_module.CONNECTION_POOL_IDLE == 4
