@@ -669,6 +669,38 @@ SCENARIOS = {
     ),
 }
 
+# An error status whose body then fails. ``stream`` has handed the status to its caller by
+# then (the API answers 404 for a missing trip on the status alone); ``get`` only ever
+# reports the failure. A transport that read the body before handing over the status would
+# turn the first into the second.
+STATUS_THEN_FAILURE = {}
+for _status, _reason in ((404, b"Not Found"), (500, b"Internal Server Error")):
+    _line = b"HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\n" % (_status, _reason)
+    _length = _line + b"Content-Length: 100\r\n\r\n"
+    _chunked = _line + b"Transfer-Encoding: chunked\r\n\r\n"
+    _close = _line + b"\r\n"
+    _short = INCOMPLETE + "(received 40 bytes, expected 100)"
+    for _name, _row in {
+        "reset-mid-body-length": ([_length + b"0123", RESET_DELAY, RESET], "ReadError", ""),
+        "reset-mid-body-chunked": (
+            [_chunked + b"4\r\noops\r\n", RESET_DELAY, RESET],
+            "ReadError",
+            "",
+        ),
+        "reset-mid-body-close": ([_close + b"not f", RESET_DELAY, RESET], "ReadError", ""),
+        "stall-mid-body-length": ([_length + b"0123456789", HANG], "ReadTimeout", ""),
+        "stall-mid-body-chunked": ([_chunked + b"4\r\noops\r\n", HANG], "ReadTimeout", ""),
+        "stall-mid-body-close": ([_close + b"not f", HANG], "ReadTimeout", ""),
+        "truncated-length": ([_length + b"x" * 40], "RemoteProtocolError", _short),
+        "truncated-chunked": (
+            [_chunked + b"10\r\nabc"],
+            "RemoteProtocolError",
+            INCOMPLETE + "(incomplete chunked read)",
+        ),
+    }.items():
+        STATUS_THEN_FAILURE[f"{_status}-then-{_name}"] = _status
+        SCENARIOS[f"{_status}-then-{_name}"] = _row
+
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("name", list(SCENARIOS))
@@ -683,6 +715,14 @@ def test_scenario_outcomes_are_identical(name, mode):
         assert default.get("error") == f"httpx.{expected}", default
         if detail is not None:
             assert default["message"] == detail
+    assert lean == default
+
+
+@pytest.mark.parametrize("name", list(STATUS_THEN_FAILURE))
+def test_error_status_reaches_the_caller_before_its_body_fails(name):
+    default, lean = both(SCENARIOS[name][0], "stream")
+    assert default["head"]["status"] == STATUS_THEN_FAILURE[name]
+    assert default["error"] == f"httpx.{SCENARIOS[name][1]}"
     assert lean == default
 
 
@@ -848,32 +888,33 @@ def test_write_timeout_when_the_engine_stops_reading():
     assert lean == default
 
 
-def test_pool_timeout_when_every_connection_is_in_use():
-    """httpx's ``pool`` timeout: a request waits for one of ``max_connections`` places."""
+@pytest.mark.parametrize("callers, places", [(3, 2), (300, 5)])
+def test_pool_timeout_when_every_connection_is_in_use(callers, places):
+    """httpx's ``pool`` timeout: a request waits for one of ``max_connections`` places, in
+    order, however many are waiting, and a request that gives up leaves nothing behind."""
 
     async def run(transport):
-        async with FakeEngine([0.4, MOTIS_HEAD + b"\r\n" + JSON]) as engine:
+        async with FakeEngine([0.4, MOTIS_HEAD + b"\r\n" + JSON], backlog=512) as engine:
             timeout = httpx.Timeout(5, pool=0.15)
             async with new_client(engine.url, transport, timeout) as client:
-                first = await asyncio.gather(
-                    *(exchange(client, "get") for _ in range(3)), return_exceptions=True
-                )
-                # The places are free again, and the timed-out request did not keep one.
-                second = await asyncio.gather(*(exchange(client, "get") for _ in range(2)))
+                first = await asyncio.gather(*(exchange(client, "get") for _ in range(callers)))
+                waiting = len(getattr(transport, "_queue", ()))
+                # The places are free again, and the timed-out requests did not keep one.
+                second = await asyncio.gather(*(exchange(client, "get") for _ in range(places)))
             outcomes = [
                 (outcome.get("status"), outcome.get("error"), outcome.get("message"))
                 for outcome in [*first, *second]
             ]
-            return outcomes, engine.connections
+            return outcomes, engine.connections, waiting
 
-    default = run_in_loop(
-        run(httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=2), trust_env=False))
-    )
-    lean = run_in_loop(run(MotisTransport(max_connections=2)))
-    ok = (200, None, None)
-    assert default[0] == [ok, ok, (None, "httpx.PoolTimeout", ""), ok, ok]
+    limits = httpx.Limits(max_connections=places)
+    default = run_in_loop(run(httpx.AsyncHTTPTransport(limits=limits, trust_env=False)))
+    lean = run_in_loop(run(MotisTransport(max_connections=places)))
+    ok, timed_out = (200, None, None), (None, "httpx.PoolTimeout", "")
+    assert default[0] == [ok] * places + [timed_out] * (callers - places) + [ok] * places
     assert lean == default
-    assert lean[1] == 4  # the request that timed out waiting never connected
+    assert lean[1] == 2 * places  # a request that timed out waiting never connected
+    assert lean[2] == 0  # and is no longer queued
 
 
 def test_unsupported_schemes_are_refused():
@@ -1126,6 +1167,172 @@ def test_closing_the_client_fails_requests_in_flight():
     assert run_without_leaks(lambda: run(MotisTransport)) == default
 
 
+@pytest.mark.parametrize("framing", ["close", "length", "chunked"])
+def test_caller_that_stops_at_its_byte_budget_frees_the_connection(framing):
+    """The timetable reads stop at a byte budget: the body crosses it, the engine stalls,
+    and the caller leaves the ``stream`` block. The socket closes then (not at a read
+    timeout) and the one place is free for the next call."""
+    sent = payload(300 * 1024)
+    head = {
+        "close": MOTIS_HEAD + b"\r\n",
+        "length": OK + b"Content-Length: 1048576\r\n\r\n",
+        "chunked": CHUNKED + b"%x\r\n" % (1024 * 1024),
+    }[framing]
+
+    async def run(transport):
+        async with FakeEngine([head + sent, HANG]) as engine:
+            async with new_client(engine.url, transport, 30) as client:
+                received = []
+                for _ in range(2):
+                    size = 0
+                    try:
+                        async with client.stream("GET", "/api/v6/stoptimes") as response:
+                            async for chunk in response.aiter_bytes():
+                                size += len(chunk)
+                                if size > 100 * 1024:
+                                    raise OverflowError
+                    except OverflowError:
+                        received.append(size > 100 * 1024)
+                    held = len(getattr(transport, "_connections", ()))
+                    gone = engine.clients_gone
+                    for _ in range(200):  # the engine notices within a loop turn or two
+                        if engine.clients_gone > gone:
+                            break
+                        await asyncio.sleep(0.01)
+            seen = received, engine.connections, engine.clients_gone, held
+        return (*seen, await settle())
+
+    limits = httpx.Limits(max_connections=1)
+    default = run_in_loop(run(httpx.AsyncHTTPTransport(limits=limits, trust_env=False)))
+    lean = run_without_leaks(lambda: run(MotisTransport(max_connections=1)))
+    assert default[:3] == ([True, True], 2, 2)
+    assert lean == ([True, True], 2, 2, 0, set())
+
+
+async def keep_alive_engine(reader, writer):
+    """Photon's shape: every request on the connection gets 200 KB with a Content-Length."""
+    try:
+        while True:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n" + bytes(200_000))
+            await writer.drain()
+    except asyncio.IncompleteReadError, ConnectionError:
+        pass
+    finally:
+        writer.close()
+
+
+async def cancelled_at_every_turn(transport, in_use):
+    """Cancel one call at each of its first 120 event-loop turns, the way a request deadline
+    does, in both call shapes; then what the transport still holds, and one more call."""
+    server = await asyncio.start_server(keep_alive_engine, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        async with new_client(url, transport, 5) as client:
+            for mode in MODES:
+                for turns in range(120):
+                    call = asyncio.create_task(exchange(client, mode))
+                    for _ in range(turns):
+                        await asyncio.sleep(0)
+                    call.cancel()
+                    await asyncio.gather(call, return_exceptions=True)
+            await asyncio.sleep(0.1)
+            held = in_use(transport)
+            return held, (await exchange(client, "get")).get("status")
+    finally:
+        server.close()
+
+
+def test_plain_httpx_strands_pooled_connections_when_cancelled():
+    """Why no local engine client runs on httpx's pooled transport (httpcore 1.0.9): a call
+    cancelled in the loop turn after its connection is established, or inside the pool's
+    close of a finished response, leaves that connection in the pool, never idle, for good;
+    enough of them and every call fails with a pool timeout. If this starts failing, the
+    defect was fixed upstream."""
+
+    def in_use(transport):
+        return [repr(item) for item in transport._pool.connections if not item.is_idle()]
+
+    stranded, status = run_in_loop(
+        cancelled_at_every_turn(httpx.AsyncHTTPTransport(trust_env=False), in_use)
+    )
+    assert stranded and status == 200
+
+
+def test_calls_cancelled_at_every_turn_strand_nothing():
+    def in_use(transport):
+        return len(transport._connections), len(transport._queue)
+
+    async def run():
+        before = socket_descriptors()
+        outcome = await cancelled_at_every_turn(MotisTransport(), in_use)
+        left = await settle()
+        return outcome, left, socket_descriptors() == before
+
+    assert run_without_leaks(run) == (((0, 0), 200), set(), True)
+
+
+def test_storm_of_aborted_and_abandoned_calls_drains():
+    """Far more callers than places against a slow engine, in waves: most are cancelled
+    mid-call (a request deadline, a client that went away), some are left running with
+    nobody waiting for them (the timetable's read-ahead is not cancelled with its request),
+    and the ones still queued give up at the pool timeout. Afterwards nothing is held or
+    queued, no connection object is left, and the next call is answered."""
+    places, waves, callers = 20, 40, 75
+    slow = [0.03, MOTIS_HEAD + b"\r\n" + JSON[:10], 0.02, JSON[10:]]
+    fast = [MOTIS_HEAD + b"\r\n" + JSON]
+
+    async def run():
+        import opentransit.motis_transport as module
+
+        rng = random.Random(3)
+        transport = MotisTransport(max_connections=places)
+        before = socket_descriptors()
+        async with FakeEngine(slow, backlog=512) as engine:
+            async with new_client(engine.url, transport, httpx.Timeout(2, pool=0.1)) as client:
+                abandoned, most_held, most_queued = [], 0, 0
+                for _ in range(waves):
+                    calls = [
+                        asyncio.create_task(exchange(client, rng.choice(MODES)))
+                        for _ in range(callers)
+                    ]
+                    await asyncio.sleep(rng.uniform(0.001, 0.03))
+                    most_held = max(most_held, len(transport._connections))
+                    most_queued = max(most_queued, len(transport._queue))
+                    aborted = []
+                    for call in calls:
+                        if rng.random() < 0.15:
+                            abandoned.append(call)
+                        else:
+                            call.cancel()
+                            aborted.append(call)
+                    await asyncio.gather(*aborted, return_exceptions=True)
+                engine.script = fast
+                ends = await asyncio.gather(*abandoned)  # nobody cancels these: they end
+                ends = {outcome.get("status") or outcome["error"] for outcome in ends}
+                held = len(transport._connections), len(transport._queue)
+                answered = (await exchange(client, "get")).get("status")
+                await asyncio.sleep(0.05)  # the loop drops a closed socket a turn later
+                for _ in range(200):
+                    if not engine._tasks:
+                        break
+                    await asyncio.sleep(0.01)
+                # A cancelled task keeps its frames, and with them its connection object.
+                calls = aborted = abandoned = call = None
+                gc.collect()
+                objects = sum(isinstance(item, module._Connection) for item in gc.get_objects())
+                open_at_engine = len(engine._tasks)
+                sockets = None if before is None else socket_descriptors() - before - 1
+        return (
+            (most_held <= places, most_queued > places),
+            ends <= {200, "httpx.PoolTimeout"},
+            (held, answered, open_at_engine, objects, sockets in (None, 0)),
+            await settle(),
+        )
+
+    assert run_without_leaks(run) == ((True, True), True, ((0, 0), 200, 0, 0, True), set())
+
+
 def test_500_concurrent_requests_leave_no_socket_open():
     count = 500
 
@@ -1159,33 +1366,37 @@ def test_500_concurrent_requests_leave_no_socket_open():
     assert lean[5] is True
 
 
-def test_the_api_builds_its_motis_client_on_this_transport() -> None:
+def test_the_api_builds_its_engine_clients_on_this_transport() -> None:
     from types import SimpleNamespace
 
-    from opentransit.api.lifecycle import _motis_client
-    from opentransit.engine_transport import DetachedTransport
+    from opentransit.api.lifecycle import _engine_client, _motis_client
 
     settings = SimpleNamespace(engine_timeout_seconds=1.2)
     injected = httpx.MockTransport(lambda request: httpx.Response(200))
 
-    async def scenario():
+    async def scenario(build, origin):
         async with (
-            _motis_client("http://127.0.0.1:8080", settings, None) as plain,
-            _motis_client("https://engine.test", settings, None) as secure,
-            _motis_client("http://127.0.0.1:8080", settings, injected) as mocked,
+            build(origin, settings, None) as plain,
+            build("https://engine.test", settings, None) as secure,
+            build(origin, settings, injected) as mocked,
+            httpx.AsyncClient() as untouched,
         ):
             return (
                 type(plain._transport),
-                (type(secure._transport), type(secure._transport._inner)),
-                (type(mocked._transport), mocked._transport._inner),
+                type(secure._transport),  # httpx's own, as before
+                mocked._transport,  # the injected one itself, as before
                 [client.headers["accept-encoding"] for client in (plain, secure, mocked)],
                 (plain.timeout, plain.trust_env, plain.follow_redirects, str(plain.base_url)),
+                untouched.headers["accept-encoding"],
             )
 
-    lean, default, kept, encodings, rest = run_in_loop(scenario())
-    assert lean is MotisTransport
-    # Anything pooled, and an injected transport, runs detached (opentransit.engine_transport).
-    assert default == (DetachedTransport, httpx.AsyncHTTPTransport)
-    assert kept == (DetachedTransport, injected)
-    assert encodings == ["identity"] * 3
-    assert rest == (httpx.Timeout(1.2), False, False, "http://127.0.0.1:8080")
+    for build, origin, identity in (
+        (_motis_client, "http://127.0.0.1:8080", True),
+        (_engine_client, "http://127.0.0.1:2322", False),  # Photon search and index admin
+    ):
+        lean, default, kept, encodings, rest, httpx_encoding = run_in_loop(scenario(build, origin))
+        assert lean is MotisTransport
+        assert default is httpx.AsyncHTTPTransport
+        assert kept is injected
+        assert encodings == ["identity" if identity else httpx_encoding] * 3
+        assert rest == (httpx.Timeout(1.2), False, False, origin)
