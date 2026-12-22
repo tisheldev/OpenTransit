@@ -17,5 +17,6 @@ RUN echo "${PHOTON_JAR_SHA256}  /opt/photon/photon-1.3.0.jar" | sha256sum -c -
 USER 10001:10001
 # The task definition supplies the same command; heap and ports live there so the memory budget
 # is reviewed in one place.
-CMD ["java", "-Xms256m", "-Xmx512m", "-jar", "/opt/photon/photon-1.3.0.jar", \
+CMD ["java", "-Xms160m", "-Xmx160m", "-XX:+UseSerialGC", \
+     "-jar", "/opt/photon/photon-1.3.0.jar", \
      "-data-dir", "/photon_data", "serve", "-listen-ip", "127.0.0.1", "-listen-port", "2322"]

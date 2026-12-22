@@ -229,7 +229,7 @@ def _mutations():
 
     def photon_heap(task):
         command = _container(task, "photon")["command"]
-        command[command.index("-Xmx512m")] = "-Xmx700m"
+        command[command.index("-Xmx160m")] = "-Xmx700m"
 
     def photon_public(task):
         command = _container(task, "photon")["command"]

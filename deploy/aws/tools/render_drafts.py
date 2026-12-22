@@ -63,10 +63,7 @@ INIT_DROPPED_CAPS = [
     "SYS_CHROOT",
 ]
 
-PHOTON_COMMAND = [
-    "java",
-    "-Xms256m",
-    "-Xmx512m",
+PHOTON_ARGUMENTS = [
     "-jar",
     "/opt/photon/photon-1.3.0.jar",
     "-data-dir",
@@ -78,7 +75,12 @@ PHOTON_COMMAND = [
     str(PHOTON_PORT),
 ]
 
-# MiB hard limits per container. Evidence: engine-only MOTIS peak 941 MB (September), Photon
+# MiB hard limits per container. The recommended split was measured locally on 22 December
+# (README, "Memory and CPU budget"): the engines need less than they were given, and the
+# verifier turns the difference into page cache for the reference database, which is what
+# startup waits for. Photon does not start with a limit at or below its -Xmx. The 4 GiB
+# variant keeps its earlier heap because the smaller one was not measured there.
+# Evidence for the other variants: engine-only MOTIS peak 941 MB (September), Photon
 # provider peak 429-448 MB at -Xmx512m under a 1 GiB cap, API 122-148 MB RSS (its cgroup peak
 # equals the 512 MiB cap because SQLite page cache counts). None is a full-stack measurement.
 VARIANTS = {
@@ -88,7 +90,8 @@ VARIANTS = {
         "cpu": "1024",
         "memory": "3072",
         "addresses": True,
-        "limits": {"init": 192, "motis": 1280, "photon": 768, "verifier": 320, "api": 512},
+        "photon_jvm": ["-Xms160m", "-Xmx160m", "-XX:+UseSerialGC"],
+        "limits": {"init": 192, "motis": 704, "photon": 512, "verifier": 1152, "api": 512},
     },
     "1vcpu-4gib": {
         "file": "ecs/variants/task-definition.1vcpu-4gib.json",
@@ -96,6 +99,7 @@ VARIANTS = {
         "cpu": "1024",
         "memory": "4096",
         "addresses": True,
+        "photon_jvm": ["-Xms256m", "-Xmx512m"],
         "limits": {"init": 256, "motis": 1536, "photon": 1024, "verifier": 256, "api": 768},
     },
     "no-addresses": {
@@ -237,7 +241,7 @@ def render_task_definition(variant: str) -> dict:
                 SERVICE_UID,
                 limits["photon"],
                 essential=True,
-                command=PHOTON_COMMAND,
+                command=["java", *spec["photon_jvm"], *PHOTON_ARGUMENTS],
                 dependsOn=[{"containerName": "init", "condition": "SUCCESS"}],
                 startTimeout=900,
                 stopTimeout=30,

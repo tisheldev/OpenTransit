@@ -27,8 +27,8 @@ services:
     image: ghcr.io/motis-project/motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330
     user: "10001"
     read_only: true
-    mem_limit: 1280m
-    memswap_limit: 1280m
+    mem_limit: 704m
+    memswap_limit: 704m
     cpuset: "0"
     cap_drop: ["ALL"]
     init: true
@@ -52,12 +52,12 @@ services:
     image: ot-t5-photon:local
     user: "10001"
     read_only: true
-    mem_limit: 768m
-    memswap_limit: 768m
+    mem_limit: 512m
+    memswap_limit: 512m
     cpuset: "0"
     cap_drop: ["ALL"]
     init: true
-    command: ["java", "-Xms256m", "-Xmx512m", "-jar", "/opt/photon/photon-1.3.0.jar", "-data-dir", "/photon_data", "serve", "-listen-ip", "127.0.0.1", "-listen-port", "2322"]
+    command: ["java", "-Xms160m", "-Xmx160m", "-XX:+UseSerialGC", "-jar", "/opt/photon/photon-1.3.0.jar", "-data-dir", "/photon_data", "serve", "-listen-ip", "127.0.0.1", "-listen-port", "2322"]
     network_mode: "service:motis"
     volumes:
       - photon-data:/photon_data
@@ -77,8 +77,8 @@ services:
     image: ot-t5-api:local
     user: "10001"
     read_only: true
-    mem_limit: 320m
-    memswap_limit: 320m
+    mem_limit: 1152m
+    memswap_limit: 1152m
     cpuset: "0"
     cap_drop: ["ALL"]
     init: true
