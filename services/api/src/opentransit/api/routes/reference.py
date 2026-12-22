@@ -9,6 +9,7 @@ encoder is compositional, so ``{"data":D,"meta":M,"page":P}`` assembled from sep
 encoded parts with the same encoder settings is the same text.
 """
 
+import asyncio
 import json
 import math
 import sqlite3
@@ -29,6 +30,16 @@ from opentransit.line_search import (
 )
 from opentransit.reference import MAX_STATION_BBOX_KM2, MAX_STOP_LINES_PAGE, STOP_MODES
 from opentransit.runtime import capture_snapshot
+
+# Large renders (a busy stop's lines page: up to about a megabyte of JSON from a few
+# megabytes of rows) that may run at once; further ones wait their turn on the event loop.
+# The pool would otherwise run 40 together. Measured under the 512 MiB limit, a burst of 40
+# distinct cold pages is as fast one at a time as 2, 4, 8 or all 40 at a time on one CPU (26
+# to 29 pages a second) and nine times faster than all 40 on eight CPUs, where the threads
+# mostly pass the interpreter lock around (31 pages a second against 3.3). One at a time,
+# RssAnon peaks 70 MiB lower than without a limit and a small read sent during the burst
+# waits 41 ms at the 95th percentile instead of 0.9 s.
+LARGE_RENDER_CONCURRENCY = 1
 
 PageLimit = Annotated[int, Query(ge=1, le=100)]
 Cursor = Annotated[str | None, Query(max_length=2048)]
@@ -162,6 +173,13 @@ def _render_stop_lines(items) -> bytes:
     return ("[" + ",".join(map(route_text, items)) + "]").encode("utf-8")
 
 
+def _large_lines_page(reference, stop_id: str, limit: int) -> bool:
+    """Whether the store expects a large lines page; a stand-in store without the answer
+    is read as before."""
+    is_large = getattr(reference, "lines_page_is_large", None)
+    return is_large is not None and is_large(stop_id, limit)
+
+
 class _RenderedJSON(JSONResponse):
     """A JSON response whose body is already rendered (same class, headers and media type)."""
 
@@ -190,6 +208,15 @@ def reference_router(clock, problem) -> APIRouter:
             return render_items(data["items"]), b',"page":' + page
         return _render(_public(data)), b""
 
+    turns: list = [None, None]
+
+    def large_render_turns() -> asyncio.Semaphore:
+        """This event loop's semaphore (a semaphore belongs to the loop it first waits on)."""
+        loop = asyncio.get_running_loop()
+        if turns[0] is not loop:
+            turns[:] = loop, asyncio.Semaphore(LARGE_RENDER_CONCURRENCY)
+        return turns[1]
+
     async def serve(
         request: Request,
         key,
@@ -198,11 +225,15 @@ def reference_router(clock, problem) -> APIRouter:
         paginated=False,
         cursor=None,
         render_items=_render_items,
+        large=None,
     ):
         """Serve one reference read; ``key`` is every validated parameter of the request.
 
         A cached fragment is served on the event loop (no SQLite, no thread hand-off); a
         miss computes on the thread pool exactly where the synchronous handler used to run.
+        A read that ``large(reference)`` says is large first waits for one of the
+        ``LARGE_RENDER_CONCURRENCY`` turns. Reference reads have no deadline and the clock
+        and snapshot are taken before the wait, so waiting changes no response.
         """
         snapshot = capture_snapshot(request.app.state)  # Capture before any work/await.
         now = clock()
@@ -215,11 +246,25 @@ def reference_router(clock, problem) -> APIRouter:
         # Bound to this store, so to its generation; stand-in stores without one are served
         # uncached.
         cache = getattr(reference, "response_cache", None)
-        fragments = cache.get(key) if cache is not None else None
-        if fragments is None:
+
+        async def produce():
             fragments = await run_in_threadpool(
                 compute, reference, operation, paginated, render_items
             )
+            if cache is not None and not isinstance(fragments, str):
+                cache.put(key, fragments)
+            return fragments
+
+        fragments = cache.get(key) if cache is not None else None
+        if fragments is None:
+            if large is not None and large(reference):
+                async with large_render_turns():
+                    # Another request may have rendered this page during the wait.
+                    fragments = cache.get(key) if cache is not None else None
+                    if fragments is None:
+                        fragments = await produce()
+            else:
+                fragments = await produce()
             if fragments == "invalid":
                 code = "INVALID_CURSOR" if cursor else "INVALID_REQUEST"
                 return problem(request, 422, code, "Check the declared selectors and pagination.")
@@ -227,8 +272,6 @@ def reference_router(clock, problem) -> APIRouter:
                 return problem(request, 503, "DATA_UNAVAILABLE", "Reference data is unavailable.")
             if fragments == "missing":
                 return problem(request, 404, "NOT_FOUND", "Resource absent in this generation.")
-            if cache is not None:
-                cache.put(key, fragments)
         data, page = fragments
         meta = _render(jsonable_encoder(metadata(request, snapshot, now)))
         return _RenderedJSON(b'{"data":' + data + b',"meta":' + meta + page + b"}")
@@ -332,6 +375,7 @@ def reference_router(clock, problem) -> APIRouter:
             paginated=True,
             cursor=cursor,
             render_items=_render_stop_lines,
+            large=lambda ref: _large_lines_page(ref, stop_id, limit),
         )
 
     def position(request: Request, lat: float | None, lon: float | None):

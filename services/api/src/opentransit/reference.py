@@ -118,6 +118,10 @@ SERVED_TRANSLATIONS = (("stops", "stop_name"), ("routes", "route_long_name"))
 LOCALITY_PROVENANCE_KEY = "localityProvenance"
 # A stop's lines (board 7): routes per page; each carries its patterns' ordered stops.
 MAX_STOP_LINES_PAGE = 50
+# A stop that, with its platforms, is on at least this many routes has a large lines page
+# (about 60 KiB and half a millisecond per route with every pattern's stops); the API
+# renders only a few of those at a time. A quarter of the national stops.
+BUSY_STOP_ROUTES = 8
 _INTEGER = frozenset({int})
 _TEXT = frozenset({str})
 _BASIC_ROUTE_TYPE_MODES = {
@@ -1385,6 +1389,7 @@ class ReferenceStore:
                     pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
                 }
                 self._stop_refs, self.stop_points = self._load_stop_refs(connection)
+                self._busy_stops = self._load_busy_stops(connection, self._stop_refs)
                 # Keyed by the lookup's own ID strings (same order, equal keys): one copy
                 # of every stop ID is kept for the store instead of one per index.
                 refs = self._stop_refs
@@ -1475,6 +1480,43 @@ class ReferenceStore:
                 points.append((latitude, longitude, stop_id))
         # stop() matches either column; a stop ID wins over another stop's source ID.
         return {**by_source_id, **by_stop_id}, StopPoints(points)
+
+    @staticmethod
+    def _load_busy_stops(
+        connection: sqlite3.Connection, refs: dict[str, _StopRef]
+    ) -> frozenset[str]:
+        """Stops on at least ``BUSY_STOP_ROUTES`` routes, counting their platforms' routes.
+
+        ``route_stops`` has one row per route and stop, so the sum over a stop and its
+        platforms is an upper bound of the distinct routes its lines page can list. One
+        scan of the covering stop index (about 30 ms nationally); the IDs are the lookup's
+        own strings.
+        """
+        counts = {
+            stop_id: count
+            for stop_id, count in connection.execute(
+                "SELECT stop_id, count(*) FROM route_stops INDEXED BY route_stops_stop_idx "
+                "GROUP BY stop_id"
+            )
+        }
+        return frozenset(
+            ref.stop_id
+            for stop_id, ref in refs.items()
+            if stop_id == ref.stop_id
+            and counts.get(stop_id, 0) + sum(counts.get(child[0], 0) for child in ref.children)
+            >= BUSY_STOP_ROUTES
+        )
+
+    def lines_page_is_large(self, stop_id: str, limit: int) -> bool:
+        """Whether ``stop_lines`` for this stop and page size can list many routes.
+
+        From memory, for callers deciding how to schedule the read: false means the page
+        has fewer than ``BUSY_STOP_ROUTES`` routes whatever the cursor and patterns.
+        """
+        return (
+            limit >= BUSY_STOP_ROUTES
+            and public_stop_id(stop_id.removeprefix(STOP_PREFIX)) in self._busy_stops
+        )
 
     def _stop_rows(self, connection: sqlite3.Connection, stop_ids: list[str]) -> dict:
         """Full ``stops`` rows by stop ID (primary-key lookups, at most 500 per statement)."""
