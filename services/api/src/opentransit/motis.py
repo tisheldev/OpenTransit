@@ -1,20 +1,28 @@
 """Pinned MOTIS v2.11.2 /api/v6 adapter; full engine identities are preserved."""
 
 import hashlib
+import importlib.util
 import json
 import math
 import re
 import sqlite3
+import struct
+import sys
+from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 
 import httpx
+from pydantic import TypeAdapter
+from pydantic_core import from_json
 
 from opentransit.api.schemas import (
     Boarding,
     Coordinate,
     Geometry,
     Journey,
+    JourneyResponse,
     Leg,
     Location,
     StopLocation,
@@ -22,7 +30,7 @@ from opentransit.api.schemas import (
     Timing,
     Transit,
 )
-from opentransit.boarding import boarding_geometry
+from opentransit.boarding import BoardingGeometry, boarding_geometry
 from opentransit.core.generation import Generation, instant
 from opentransit.core.time import (
     checked_duration_seconds,
@@ -49,6 +57,34 @@ MODE_MAP = {
     "WALK": "walk",
 }
 RANKING_POLICY = "motis-v2.11.2-feasible-engine-order-v1"
+
+# httpcore asks whether sniffio is installed by importing it, for every lock, event and
+# connection it makes: six times per engine call, since MOTIS closes each connection. A
+# failed import is not remembered, so each attempt searches the whole import path again
+# (0.4 ms of CPU per call in the image). Where sniffio is absent, record that once: the
+# imports then fail at once with the same ImportError.
+if "sniffio" not in sys.modules and importlib.util.find_spec("sniffio") is None:
+    sys.modules["sniffio"] = None
+# Asked for a compressed body the engine gzips it and the client inflates it, on one shared
+# CPU over loopback. The decoded body is the same either way.
+_UNCOMPRESSED = {"Accept-Encoding": "identity"}
+
+
+def _plan_body(response: httpx.Response) -> object:
+    """response.json() for a plan body, about twice as fast on a 100 KB answer.
+
+    Where both parsers accept a body they build equal values (same types, float bits and
+    key order). This one refuses some bodies json accepts (a lone surrogate escape, UTF-16,
+    nesting over 200 deep) and raises ValueError for them, so json then decides, as it
+    did, what the body is or how it fails.
+    """
+    content = response.content
+    try:
+        return from_json(content, allow_partial=False)
+    except ValueError:
+        return json.loads(content)
+
+
 TRANSIT_MODE_MAP = {
     "bus": ("BUS", "COACH"),
     "rail": ("HIGHSPEED_RAIL", "LONG_DISTANCE", "NIGHT_RAIL", "REGIONAL_RAIL", "SUBURBAN"),
@@ -64,6 +100,9 @@ class PlanResult:
     warnings: list[str]
     ranking_policy: str
     applied_constraints: dict[str, object]
+    # Only from plan(spliced=True): the JSON of each leg shape, in leg order, for
+    # spliced_body(); those journeys' legs carry SPLICED_SHAPE instead of coordinates.
+    shapes: list[bytes] | None = None
 
 
 class EngineFailure(Exception):
@@ -79,17 +118,12 @@ class UnexpectedLiveDataError(ValueError):
     """The scheduled-only adapter received explicitly live-annotated data."""
 
 
-def geometry(value: dict | None) -> Geometry | None:
-    if value is not None and not isinstance(value, dict):
-        raise ValueError("Invalid geometry object")
-    if not value or not value.get("points"):
-        return None
-    precision = value.get("precision", 6)
-    if not isinstance(precision, int) or not 0 <= precision <= 7:
-        raise ValueError("Invalid geometry precision")
-    encoded = value["points"]
-    if not isinstance(encoded, str) or len(encoded) > 1_000_000:
-        raise ValueError("Invalid geometry length")
+# Whole points only: two varints of at most seven characters each (63..126), at least twice.
+_WELL_FORMED_POLYLINE = re.compile(r"(?:[_-~]{0,6}[?-^][_-~]{0,6}[?-^]){2,}")
+
+
+def _decode_checked(encoded: str, precision: int) -> list[list[float]]:
+    """The decoder that defines the result and every rejection of a bad polyline."""
     coordinates, accumulators, index = [], [0, 0], 0
     while index < len(encoded):
         for axis in range(2):
@@ -112,10 +146,167 @@ def geometry(value: dict | None) -> Geometry | None:
         coordinates.append([lon, lat])
     if len(coordinates) < 2:
         raise ValueError("LineString needs at least two positions")
-    return Geometry(coordinates=coordinates)
+    return coordinates
 
 
-def location(value: dict) -> Location:
+def _decode(encoded: str, precision: int) -> list[list[float]]:
+    """``_decode_checked`` for a well-formed polyline, in one pass over its bytes.
+
+    The same integer accumulators are divided once by the same integer ``10**precision``, so
+    every float is the one ``_decode_checked`` computes. Anything it would reject, or that
+    this loop does not handle (a malformed string, a point outside the valid range), is
+    handed to it unchanged, so rejections stay exactly its own.
+    """
+    if not _WELL_FORMED_POLYLINE.fullmatch(encoded):
+        return _decode_checked(encoded, precision)
+    scale = 10**precision
+    # Division by a positive integer is monotonic and +-90*scale / scale is exact, so the
+    # integer bounds hold exactly when the float bounds of _decode_checked hold.
+    lat_limit, lon_limit = 90 * scale, 180 * scale
+    coordinates = []
+    append = coordinates.append
+    lat = lon = result = shift = 0
+    at_latitude = True
+    for byte in encoded.encode("ascii"):
+        if byte >= 95:  # Continuation: the low five bits of (byte - 63).
+            result |= (byte - 95) << shift
+            shift += 5
+            continue
+        result |= (byte - 63) << shift
+        delta = ~(result >> 1) if result & 1 else result >> 1
+        result = shift = 0
+        if at_latitude:
+            lat += delta
+            at_latitude = False
+            continue
+        lon += delta
+        at_latitude = True
+        if not (-lat_limit <= lat <= lat_limit and -lon_limit <= lon <= lon_limit):
+            return _decode_checked(encoded, precision)
+        append([lon / scale, lat / scale])
+    return coordinates
+
+
+def _encoded_shape(value: dict | None) -> tuple[str, int] | None:
+    """A leg geometry's polyline and precision; None when the engine gave no shape."""
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("Invalid geometry object")
+    if not value or not value.get("points"):
+        return None
+    precision = value.get("precision", 6)
+    if not isinstance(precision, int) or not 0 <= precision <= 7:
+        raise ValueError("Invalid geometry precision")
+    encoded = value["points"]
+    if not isinstance(encoded, str) or len(encoded) > 1_000_000:
+        raise ValueError("Invalid geometry length")
+    return encoded, precision
+
+
+def geometry(value: dict | None) -> Geometry | None:
+    found = _encoded_shape(value)
+    if found is None:
+        return None
+    # Fresh lists of floats from the decoder: validation could only copy them.
+    return Geometry.model_construct(coordinates=_decode(*found))
+
+
+# The same shapes come back in most answers (a trip's path between two stops, the walk from
+# a stop to the next), and a shape is most of a journey's bytes. plan(spliced=True) keeps a
+# shape's JSON and its boarding geometry instead of decoding, measuring and serializing it
+# again. Both are pure functions of the cache key (the polyline text and precision; for the
+# boarding also the two stop positions and the mode), so an entry is valid for any
+# generation and a hit is what a miss would compute. Coordinates are not kept: as Python
+# lists they take about six times the JSON's memory.
+SHAPE_CACHE_BYTES = 8 * 1024 * 1024
+_SHAPE_ENTRY_OVERHEAD = 600  # Key tuple, entry, dict slots and one boarding result.
+_SHAPE_BOARDINGS = 4  # Boarding results kept per shape; further ones are computed each time.
+_GEOMETRY_JSON = TypeAdapter(Geometry).dump_json
+_RESPONSE_JSON = TypeAdapter(JourneyResponse).dump_json
+_STOP_PAIR = struct.Struct("<4d")
+# A spliced leg's placeholder. A real shape has at least two positions, so its JSON below
+# cannot be a real leg's, and inside a JSON string every quote is escaped.
+SPLICED_SHAPE = Geometry.model_construct(coordinates=[])
+_SPLICE_MARK = b'"geometry":' + _GEOMETRY_JSON(SPLICED_SHAPE)
+
+
+class _CachedShape:
+    __slots__ = ("encoded", "precision", "json", "boardings")
+
+    def __init__(self, encoded: str, precision: int, coordinates: list[list[float]]):
+        self.encoded = encoded
+        self.precision = precision
+        self.json = _GEOMETRY_JSON(Geometry.model_construct(coordinates=coordinates))
+        self.boardings: dict[tuple[bytes, str], BoardingGeometry] = {}
+
+    def boarding(
+        self,
+        stop: tuple[float, float],
+        following: tuple[float, float],
+        mode: str,
+        coordinates: list[list[float]] | None,
+    ) -> BoardingGeometry:
+        """boarding_geometry() over this shape; ``coordinates`` when already decoded."""
+        # The exact bits of the positions: 0.0 and -0.0 are equal but project differently.
+        key = (_STOP_PAIR.pack(*stop, *following), mode)
+        found = self.boardings.get(key)
+        if found is None:
+            if coordinates is None:
+                coordinates = _decode(self.encoded, self.precision)
+            found = boarding_geometry(stop, coordinates, following, mode)
+            if len(self.boardings) < _SHAPE_BOARDINGS:
+                self.boardings[key] = found
+        return found
+
+
+class _ShapeCache:
+    """Least-recently-used shapes within a byte budget (polyline text plus JSON)."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.size = 0
+        self.entries: OrderedDict[tuple[str, int], _CachedShape] = OrderedDict()
+
+    def shape(self, value: dict | None) -> tuple[_CachedShape | None, list[list[float]] | None]:
+        """The shape of a leg geometry and, when it had to be decoded, its coordinates."""
+        key = _encoded_shape(value)
+        if key is None:
+            return None, None
+        found = self.entries.get(key)
+        if found is not None:
+            self.entries.move_to_end(key)
+            return found, None
+        coordinates = _decode(*key)
+        found = _CachedShape(*key, coordinates)
+        cost = len(found.encoded) + len(found.json) + _SHAPE_ENTRY_OVERHEAD
+        if cost <= self.limit:
+            self.entries[key] = found
+            self.size += cost
+            while self.size > self.limit:
+                _, dropped = self.entries.popitem(last=False)
+                self.size -= len(dropped.encoded) + len(dropped.json) + _SHAPE_ENTRY_OVERHEAD
+        return found, coordinates
+
+
+_SHAPES = _ShapeCache(SHAPE_CACHE_BYTES)
+
+
+def spliced_body(response: JourneyResponse, shapes: list[bytes]) -> bytes:
+    """The response's JSON with each SPLICED_SHAPE replaced by its shape's JSON, in order.
+
+    The bytes are those of serializing the response with the shapes' coordinates in place:
+    the same serializer writes the response here and wrote each shape when it was cached.
+    """
+    parts = _RESPONSE_JSON(response, by_alias=True).split(_SPLICE_MARK)
+    if len(parts) != len(shapes) + 1:
+        raise RuntimeError("Spliced leg shapes do not match the response")
+    body = [parts[0]]
+    for shape, rest in zip(shapes, parts[1:], strict=True):
+        body += (b'"geometry":', shape, rest)
+    return b"".join(body)
+
+
+def _position(value: dict) -> tuple[float, float, object]:
+    """A place's checked latitude and longitude and its public stop reference."""
     lat, lon = float(value["lat"]), float(value["lon"])
     if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90:
         raise ValueError("Invalid location")
@@ -124,6 +315,11 @@ def location(value: dict) -> Location:
     stop_id = value.get("stopId")
     if stop_id:
         stop_id = _public_reference("stop", stop_id)
+    return lat, lon, stop_id
+
+
+def location(value: dict) -> Location:
+    lat, lon, stop_id = _position(value)
     return Location(
         name=value["name"],
         latitude=lat,
@@ -133,8 +329,25 @@ def location(value: dict) -> Location:
     )
 
 
+@lru_cache(maxsize=4096)
+def _local_clock(text: str) -> datetime:
+    """to_local_display(instant(text)); the same few hundred instants fill every answer."""
+    return to_local_display(instant(text))
+
+
 def timing(value: dict) -> Timing:
-    start = instant(value["scheduledStartTime"])
+    start_text = value["scheduledStartTime"]
+    # The cached path only for two strings, and reading no more than the steps below have
+    # read by then: a failure must be the one they raise, in their order (start, then end).
+    if type(start_text) is str and type(end_text := value.get("scheduledEndTime")) is str:
+        try:
+            local_start, local_end = _local_clock(start_text), _local_clock(end_text)
+            checked_duration_seconds(local_start, local_end)
+        except ValueError, OverflowError:
+            pass  # Unreadable or reversed: the steps below raise what they always did.
+        else:
+            return Timing(scheduledDeparture=local_start, scheduledArrival=local_end)
+    start = instant(start_text)
     end = instant(value["scheduledEndTime"])
     try:
         checked_duration_seconds(start, end)
@@ -154,9 +367,17 @@ def _public_reference(kind: str, engine_id: str) -> str:
     return f"{prefix}{source_id}"
 
 
+_DATED_TRIP = re.compile(r"(\d{8})_(\d{2}:\d{2}(?::\d{2})?)_mot60day_(.+)")
+
+
+@lru_cache(maxsize=512)
+def _service_date(text: str) -> date:
+    return datetime.strptime(text, "%Y%m%d").date()
+
+
 def transit(value: dict) -> Transit:
     engine_id = value["tripId"]
-    match = re.fullmatch(r"(\d{8})_(\d{2}:\d{2}(?::\d{2})?)_mot60day_(.+)", engine_id)
+    match = _DATED_TRIP.fullmatch(engine_id)
     if not match:
         raise ValueError("Unrecognized dated trip identity")
     return Transit(
@@ -167,7 +388,7 @@ def transit(value: dict) -> Transit:
         headsign=value.get("headsign"),
         engineTripId=engine_id,
         sourceTripId=match[3],
-        serviceDate=datetime.strptime(match[1], "%Y%m%d").date(),
+        serviceDate=_service_date(match[1]),
         startTime=match[2],
     )
 
@@ -178,6 +399,8 @@ STREET_PATH_UNAVAILABLE = "street_path_unavailable"
 def _optional_clock(value: object) -> datetime | None:
     if value is None:
         return None
+    if type(value) is str:
+        return _local_clock(value)
     return to_local_display(instant(value))
 
 
@@ -196,13 +419,24 @@ def stopovers(value: object) -> list[Stopover] | None:
                 return None
             if item.get("pickupType") == "NOT_ALLOWED" and item.get("dropoffType") == "NOT_ALLOWED":
                 continue
-            place = location(item)
+            lat, lon, stop_id = _position(item)
+            name, code = item["name"], item.get("stopCode")
+            if (
+                type(name) is not str
+                or not (stop_id is None or type(stop_id) is str)
+                or not (code is None or type(code) is str)
+            ):
+                # Not already what a Location holds: let its validation decide, as before.
+                place = Location(
+                    name=name, latitude=lat, longitude=lon, stopId=stop_id, stopCode=code
+                )
+                name, stop_id = place.name, place.stopId
             result.append(
                 Stopover(
-                    name=place.name,
-                    stopId=place.stopId,
-                    latitude=place.latitude,
-                    longitude=place.longitude,
+                    name=name,
+                    stopId=stop_id,
+                    latitude=lat,
+                    longitude=lon,
                     scheduledArrival=_optional_clock(item.get("scheduledArrival")),
                     scheduledDeparture=_optional_clock(item.get("scheduledDeparture")),
                 )
@@ -219,7 +453,9 @@ def boarding(
     shape: Geometry | None,
     middle: list[Stopover] | None,
     headsign: str | None,
+    cached: tuple[_CachedShape, list[list[float]] | None] | None = None,
 ) -> Boarding:
+    """Where to board; ``cached`` (a spliced leg's shape) replaces ``shape``'s coordinates."""
     following = (
         Location(
             name=middle[0].name,
@@ -230,12 +466,12 @@ def boarding(
         if middle
         else end
     )
-    found = boarding_geometry(
-        (start.longitude, start.latitude),
-        shape.coordinates if shape else None,
-        (following.longitude, following.latitude),
-        mode,
-    )
+    stop = (start.longitude, start.latitude)
+    toward = (following.longitude, following.latitude)
+    if cached is None:
+        found = boarding_geometry(stop, shape.coordinates if shape else None, toward, mode)
+    else:
+        found = cached[0].boarding(stop, toward, mode, cached[1])
     return Boarding(
         bearingDegrees=found.bearing_degrees,
         bearingSource=found.bearing_source,
@@ -279,7 +515,13 @@ def normalize(
     *,
     arrive_by: bool = False,
     allowed_modes: set[str] | None = None,
+    shapes: list[bytes] | None = None,
 ) -> Journey:
+    """One engine itinerary as a Journey.
+
+    With ``shapes`` (plan(spliced=True)) each leg shape's JSON is appended to it and the
+    leg carries SPLICED_SHAPE in its place; every check and every other field is the same.
+    """
     if not isinstance(raw, dict) or not isinstance(raw.get("legs"), list):
         raise ValueError("Invalid itinerary object")
     legs = []
@@ -319,7 +561,17 @@ def normalize(
             raise ValueError("Invalid leg distance")
         if mode == "walk" and distance is None and not unrouted:
             raise ValueError("Missing walking distance")
-        shape = None if unrouted else geometry(item.get("legGeometry"))
+        cached = None
+        if unrouted:
+            shape = None
+        elif shapes is None:
+            shape = geometry(item.get("legGeometry"))
+        else:
+            found, coordinates = _SHAPES.shape(item.get("legGeometry"))
+            shape = None
+            if found is not None:
+                shape, cached = SPLICED_SHAPE, (found, coordinates)
+                shapes.append(found.json)
         if unrouted:
             unavailable = STREET_PATH_UNAVAILABLE
         else:
@@ -344,7 +596,7 @@ def normalize(
                 boarding=(
                     None
                     if ride is None
-                    else boarding(mode, start, end, shape, middle, ride.headsign)
+                    else boarding(mode, start, end, shape, middle, ride.headsign, cached)
                 ),
             )
         )
@@ -384,12 +636,23 @@ def assemble_journey(legs: list[Leg], transfers: int) -> Journey:
     )
 
 
+def _instant_text(value: datetime) -> str:
+    """instant(value.isoformat()).isoformat(): an aware datetime's own ISO text.
+
+    fromisoformat() restores the wall time and UTC offset that isoformat() wrote, so
+    writing it again gives the same text; only the offset requirement remains to check.
+    """
+    if value.utcoffset() is None:
+        raise ValueError("An explicit timezone offset is required")
+    return value.isoformat()
+
+
 def _journey_fingerprint(journey: Journey) -> str:
     identity = [
         {
             "mode": leg.mode,
-            "departure": instant(leg.timing.scheduledDeparture.isoformat()).isoformat(),
-            "arrival": instant(leg.timing.scheduledArrival.isoformat()).isoformat(),
+            "departure": _instant_text(leg.timing.scheduledDeparture),
+            "arrival": _instant_text(leg.timing.scheduledArrival),
             "from": leg.origin.stopId or [leg.origin.latitude, leg.origin.longitude],
             "to": leg.destination.stopId or [leg.destination.latitude, leg.destination.longitude],
             "trip": leg.transit.engineTripId if leg.transit else None,
@@ -512,9 +775,9 @@ class MotisClient:
             "language": language,
         }
         try:
-            response = await self.client.get("/api/v6/plan", params=params)
+            response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
-            direct = response.json()["direct"]
+            direct = _plan_body(response)["direct"]
             if not isinstance(direct, list):
                 raise ValueError("Invalid direct list")
             return direct
@@ -525,7 +788,16 @@ class MotisClient:
         except ValueError, KeyError, TypeError:
             raise EngineFailure("ENGINE_INVALID_RESPONSE") from None
 
-    async def plan(self, query, generation: Generation, reference=None) -> PlanResult:
+    async def plan(
+        self, query, generation: Generation, reference=None, *, spliced: bool = False
+    ) -> PlanResult:
+        """Scheduled alternatives for a query.
+
+        ``spliced`` is for a caller that sends the result through spliced_body(): leg
+        shapes are then returned as JSON in ``PlanResult.shapes`` (from the shape cache)
+        and the legs carry SPLICED_SHAPE, so those journeys must not be used otherwise.
+        """
+        shapes: list[bytes] | None = [] if spliced else None
         try:
             origin = _engine_place(query.origin, reference)
             destination = _engine_place(query.destination, reference)
@@ -573,16 +845,16 @@ class MotisClient:
         excluded = set(query.exclude_trip_refs)
         warnings: list[str] = []
         try:
-            response = await self.client.get("/api/v6/plan", params=params)
+            response = await self.client.get("/api/v6/plan", params=params, headers=_UNCOMPRESSED)
             response.raise_for_status()
-            body = response.json()
+            body = _plan_body(response)
             candidates = body["itineraries"]
             direct = body["direct"]
             if not isinstance(candidates, list) or not isinstance(direct, list):
                 raise ValueError("Invalid itinerary list")
             raw_alternatives = candidates + direct
             if not raw_alternatives:
-                return PlanResult([], warnings, RANKING_POLICY, constraints)
+                return PlanResult([], warnings, RANKING_POLICY, constraints, shapes)
 
             journeys: list[Journey] = []
             seen: set[str] = set()
@@ -591,6 +863,7 @@ class MotisClient:
                     if "INFEASIBLE_STREET_ALTERNATIVES_OMITTED" not in warnings:
                         warnings.append("INFEASIBLE_STREET_ALTERNATIVES_OMITTED")
                     continue
+                leg_shapes: list[bytes] | None = [] if spliced else None
                 try:
                     journey = normalize(
                         alternative,
@@ -598,6 +871,7 @@ class MotisClient:
                         query.time_anchor,
                         arrive_by=query.is_arrive_by,
                         allowed_modes=set(query.modes),
+                        shapes=leg_shapes,
                     )
                 except UnexpectedLiveDataError:
                     raise EngineFailure("ENGINE_INVALID_RESPONSE") from None
@@ -625,6 +899,8 @@ class MotisClient:
                 journeys.append(
                     _with_platforms(journey, reference).model_copy(update={"id": fingerprint})
                 )
+                if leg_shapes:
+                    shapes.extend(leg_shapes)
                 if len(journeys) >= query.results:
                     break
             if raw_alternatives and not journeys:
@@ -638,9 +914,9 @@ class MotisClient:
                 ):
                     # Every alternative lacked a street path: an empty search with the
                     # disclosure, not a malformed engine response.
-                    return PlanResult([], warnings, RANKING_POLICY, constraints)
+                    return PlanResult([], warnings, RANKING_POLICY, constraints, shapes)
                 raise EngineFailure("ENGINE_INVALID_RESPONSE")
-            return PlanResult(journeys, warnings, RANKING_POLICY, constraints)
+            return PlanResult(journeys, warnings, RANKING_POLICY, constraints, shapes)
         except EngineFailure:
             raise
         except OSError, sqlite3.Error:
