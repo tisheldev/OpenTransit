@@ -1419,6 +1419,11 @@ class ReferenceStore:
         connection.execute("PRAGMA query_only=ON")
         connection.execute(f"PRAGMA mmap_size={CONNECTION_MMAP_BYTES}")
         connection.execute(f"PRAGMA cache_size=-{CONNECTION_CACHE_KIB}")
+        # Sorts that outgrow the page cache stay in memory instead of spilling to a temp
+        # file: with the 2 MiB cache the ordered translations scan at open (8 to 12 MiB)
+        # would otherwise need a writable temp directory, which the store never needed at
+        # 16 MiB. No request read was seen to sort that much.
+        connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
     @contextmanager

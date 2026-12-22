@@ -275,6 +275,8 @@ def test_pooled_connections_are_reused_read_only_and_tuned(store):
         assert second.execute("PRAGMA query_only").fetchone()[0] == 1
         assert second.execute("PRAGMA mmap_size").fetchone()[0] in (0, CONNECTION_MMAP_BYTES)
         assert second.execute("PRAGMA cache_size").fetchone()[0] == -CONNECTION_CACHE_KIB
+        # Sorts stay in memory: the store must open without a writable temp directory.
+        assert second.execute("PRAGMA temp_store").fetchone()[0] == 2
         with pytest.raises(sqlite3.OperationalError):
             second.execute("DELETE FROM stops")
 
