@@ -73,6 +73,24 @@ def _nearby_pins(reference, lat: float, lon: float, radius: float, count: int) -
     return list(pins.values())
 
 
+def _json_response(payload: dict, meta) -> JSONResponse:
+    """``JSONResponse(jsonable_encoder(payload | {"meta": meta}))`` without re-walking plain data.
+
+    ``payload`` is built here from JSON-decoded engine values and reference rows, which the
+    encoder returns unchanged, so only ``meta`` needs it. The two things the encoder would
+    still do are kept: a value the JSON writer cannot serialize takes the encoder path, and
+    so does a body that could hold a key the encoder drops (its ``_sa`` rule).
+    """
+    encoded = {**payload, "meta": jsonable_encoder(meta)}
+    try:
+        response = JSONResponse(encoded)
+    except TypeError:
+        return JSONResponse(jsonable_encoder(encoded))
+    if b'"_sa' in response.body:
+        return JSONResponse(jsonable_encoder(encoded))
+    return response
+
+
 def timetable_router(settings, clock, problem) -> APIRouter:
     router = APIRouter()
 
@@ -109,9 +127,7 @@ def timetable_router(settings, clock, problem) -> APIRouter:
         if data is None:
             return problem(request, 404, "NOT_FOUND", "The dated trip occurrence is absent.")
         data = {key: value for key, value in data.items() if not key.startswith("_")}
-        return JSONResponse(
-            jsonable_encoder({"data": data, "meta": metadata(request, snapshot, now)})
-        )
+        return _json_response({"data": data}, metadata(request, snapshot, now))
 
     @router.get("/v1/stops/{stop_id}/departures", responses=DEPARTURES_DOC)
     async def stop_departures(
@@ -192,12 +208,8 @@ def timetable_router(settings, clock, problem) -> APIRouter:
             )
         if data is None:
             return problem(request, 404, "NOT_FOUND", "The stop is absent from this generation.")
-        payload = {
-            "data": data["items"],
-            "page": {"nextCursor": data["nextCursor"]},
-            "meta": metadata(request, snapshot, now),
-        }
-        return JSONResponse(jsonable_encoder(payload))
+        payload = {"data": data["items"], "page": {"nextCursor": data["nextCursor"]}}
+        return _json_response(payload, metadata(request, snapshot, now))
 
     @router.get("/v1/departures/nearby", responses=NEARBY_DOC)
     async def nearby_departures(
@@ -268,10 +280,12 @@ def timetable_router(settings, clock, problem) -> APIRouter:
         budget = {"bytes": 0}
 
         async def summarize(pin):
+            # The stop holds a slot as before; a station's further platforms are read ahead
+            # only into slots that are free with no stop waiting for one.
             async with engine_slots:
                 try:
                     result = await next_departures(
-                        snapshot, pin["stop_id"], start_utc, horizon, per_stop, budget
+                        snapshot, pin["stop_id"], start_utc, horizon, per_stop, budget, engine_slots
                     )
                 except TimetableFailure as exc:
                     if exc.code == "ENGINE_TIMEOUT":
@@ -281,7 +295,7 @@ def timetable_router(settings, clock, problem) -> APIRouter:
                     return {"departuresState": "unavailable", "reason": "ENGINE_INVALID_RESPONSE"}
                 except OSError, sqlite3.Error:
                     return {"departuresState": "unavailable", "reason": "DATA_UNAVAILABLE"}
-            return {"departuresState": "available", **result}
+                return {"departuresState": "available", **result}
 
         try:
             async with asyncio.timeout(settings.journey_deadline_seconds):
@@ -323,8 +337,7 @@ def timetable_router(settings, clock, problem) -> APIRouter:
                 "from": start_utc.isoformat().replace("+00:00", "Z"),
                 "until": end_utc.isoformat().replace("+00:00", "Z"),
             },
-            "meta": metadata(request, snapshot, now),
         }
-        return JSONResponse(jsonable_encoder(payload))
+        return _json_response(payload, metadata(request, snapshot, now))
 
     return router
