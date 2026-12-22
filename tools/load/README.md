@@ -40,6 +40,8 @@ E=C:/ot/perf/harness/evidence          # evidence directory (files are never ove
 # once per generation: the request corpus (needs a serving, otherwise idle API for that
 # generation; --pool-scale 1.0 is the full size and takes hours, 0.05 a few minutes)
 $PY tools/load/corpus.py build --generation $G --api http://127.0.0.1:8600 --out $C --pool-scale 0.05
+# the stop-screen board at the 100 busiest stops as a class of its own (no API needed)
+$PY tools/load/corpus.py hubs --generation $G --out $C/pools-hubs/hubs.jsonl
 
 # baseline alone, all phases, three repetitions
 $PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
@@ -49,11 +51,19 @@ $PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
 $PY tools/load/perf_run.py --label base --src <baseline>/services/api/src \
     --label-b cand --src-b <candidate>/services/api/src --corpus $C --out $E --cpu 2
 
+# memory: a soak long enough to mean something (45 minutes or more per source, on pools
+# that do not repeat within it), and the sweep of heavy pages against a fresh API
+$PY tools/load/perf_run.py --label base --src <baseline>/services/api/src --corpus $C --out $E \
+    --reps 1 --phases ladder,soak,memory-sweep --mixes session --soak-seconds 2700 --soak-levels 80 \
+    --memory-sweep-requests C:/ot/perf/mem/hubs400.jsonl
+
 # the comparison table (perf_run prints it too when given two sources)
 $PY tools/load/perf_compare.py $E/base-<UTC>.json $E/cand-<UTC>.json
 
-# engine floor on a running stack (perf_run --keep-stack, or perf_stack.py up)
-$PY tools/load/perf_floor.py run --stack h1 --src <baseline>/services/api/src --corpus $C --out $E
+# engine floor and ceiling on a running stack (perf_run --keep-stack, or perf_stack.py up):
+# per class and for the session mix, the engines alone against the full stack
+$PY tools/load/perf_floor.py run --stack h1 --src <baseline>/services/api/src --corpus $C --out $E \
+    --ladder --mix session
 
 # identity gate: golden corpus, edge corpus, clocks, protocol
 python tools/load/golden.py record --base-url http://127.0.0.1:8600 --requests $C/golden.jsonl --output base.jsonl
@@ -69,10 +79,38 @@ mix and per class, the median over repetitions with `min`, `max` and `spreadPct`
 at which the load-balancer check never failed twice in a row, and CPU milliseconds per
 request per container at that rate; `summary.service` has the single-connection service
 table (`unique`: each request once, new to that API process; `repeat`: the same requests
-again, which is where an API-side cache shows); `summary.fixedRate` the soak, overload and
-recovery runs; `summary.concurrentUsers` applies the client-derived **model** to the measured rate
+again, which is where an API-side cache shows; for `hubs`, the boards at the busiest stops,
+also the share answered 200); `summary.fixedRate` the soak, overload and recovery runs;
+`summary.recoveryAfterOverload` the seconds from the end of the 150% schedule until a
+journey is answered again (or "never within 120 s"); `summary.health` every case of a
+wedged API (engine routes failing while the engine answers directly: phase, seconds and
+requests since its start, open descriptors, whether 60 idle seconds brought it back, the
+saved API log), every API restart with its reason, and the API's open descriptors after
+each phase; `summary.memoryHighWater` each container's high-water against its limit (the
+cgroup's own usage peak, which counts droppable page cache, and the peak of anonymous
+memory, which cannot be dropped) and how often usage reached the limit; `summary.kills`
+every container found dead after a phase (`oomKilled`, exit code, phase, seconds alive;
+the API is restarted and the run continues); each soak's `memory` block the API process's
+`RssAnon` at start, maximum and end with its slope over the last third in MiB per hour;
+`summary.memorySweep` whether the API survived the optional sweep;
+`summary.concurrentUsers` applies the client-derived **model** to the measured rate
 (a model, not a measurement); `reps[*].phases` holds every step's raw summary. A file with
 `"shakedown": true` is a tool check, not a result.
+
+An engine-floor file (`kind: ot-perf-engine-floor`) has per class `engineAlone`,
+`fullStack` (first pass after a restart: nothing cached), `fullStackRepeat` and `ratios`;
+with `--mix`, `sessionMix.ceilingSessionRps` is the session rate at which the engines
+alone reach their limit on this task shape: the ceiling for any API change that sends the
+engines the same calls (one that sends fewer or cheaper calls can pass it). A ladder over
+a pool smaller than what its steps send repeats requests (`poolWraps`); for a class the
+API caches, such as place searches, its full-stack rate is then the rate of cache hits.
+
+Order within a repetition: golden, service table, mix ladders, class ladders, soak,
+overload (last of these: the phase most likely to damage the API), then the hub block on
+a freshly started API. After every phase one journey, `/readyz` and a direct engine
+request are sent; a ladder also waits after each step until a journey is answered again.
+An API that stays dead is recorded as wedged, restarted, and the ladder continues between
+the last passing and the failing rate: no phase silently measures a dead process.
 
 Validity and noise, enforced or recorded by the tools:
 
@@ -91,6 +129,11 @@ Validity and noise, enforced or recorded by the tools:
 - Docker Desktop runs in a virtual machine whose CPUs the Windows host schedules: pauses
   of tens of milliseconds happen and cannot be pinned away. They bound how stable p99 and
   maxima can be; medians, p95 and CPU per request are the stable numbers.
+- Latency does not warn of memory exhaustion: a process can answer at a flat latency until
+  the kernel kills it. A memory statement needs the long soak or the sweep above; the
+  default three-minute soaks only show that the series is being recorded. The 5% corpus
+  repeats its requests within minutes, which understates growth that depends on distinct
+  requests.
 - This is one machine, one CPU model and a loopback network: ratios between two sources
   transfer to production, absolute rates do not without a run there.
 

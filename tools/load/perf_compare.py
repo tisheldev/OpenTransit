@@ -56,6 +56,19 @@ def verdict(
     return ("within noise" if overlap else "distinct (ranges apart)"), {}
 
 
+def single(value) -> dict:
+    """One value as a spread of one (not a repetition statistic)."""
+    if value is None:
+        return {}
+    return {
+        "n": 1,
+        "median": value,
+        "min": value,
+        "max": value,
+        "byRepetition": [value],
+    }
+
+
 def rows_of(summary: dict) -> dict[str, tuple[dict, str]]:
     """Flat ``name -> (spread, better)`` of one evidence summary."""
     rows: dict[str, tuple[dict, str]] = {}
@@ -69,7 +82,25 @@ def rows_of(summary: dict) -> dict[str, tuple[dict, str]]:
             rows[f"CPU ms/request at max | {name} | {group}"] = (value, "lower")
     for name, bucket in summary.get("service", {}).items():
         for key, value in bucket.items():
-            rows[f"service {name} | {key}"] = (value, "lower")
+            better = "higher" if "share" in key else "lower"
+            rows[f"service {name} | {key}"] = (value, better)
+    for role, item in summary.get("memoryHighWater", {}).items():
+        for key in ("anonPeakMiB", "usagePeakMiB"):
+            rows[f"memory high-water {role} | {key} (limit {item.get('limitMiB')})"] = (
+                single(item.get(key)),
+                "lower",
+            )
+    for name, item in summary.get("fixedRate", {}).items():
+        api = (item.get("memory") or {}).get("api") or {}
+        for key in ("anonMaxMiB", "anonSlopeLastThirdMiBPerHour"):
+            if api.get(key) is not None:
+                rows[f"memory API {key} | {name}"] = (single(api[key]), "lower")
+    if summary.get("oomKills") is not None:
+        rows["OOM kills (any container)"] = (single(summary["oomKills"]), "lower")
+    rows["recovery after overload, seconds"] = (
+        summary.get("recoveryAfterOverload", {}).get("seconds", {}),
+        "lower",
+    )
     rows["API ready seconds (warm engines)"] = (
         summary.get("apiReadySeconds", {}),
         "lower",
