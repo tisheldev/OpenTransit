@@ -118,6 +118,8 @@ SERVED_TRANSLATIONS = (("stops", "stop_name"), ("routes", "route_long_name"))
 LOCALITY_PROVENANCE_KEY = "localityProvenance"
 # A stop's lines (board 7): routes per page; each carries its patterns' ordered stops.
 MAX_STOP_LINES_PAGE = 50
+_INTEGER = frozenset({int})
+_TEXT = frozenset({str})
 _BASIC_ROUTE_TYPE_MODES = {
     0: "light_rail",
     1: "light_rail",
@@ -2088,6 +2090,112 @@ class ReferenceStore:
                 found.append(item)
         return self._page(found, limit, query, lambda row: [row["pattern_id"]])
 
+    @staticmethod
+    def _pattern_call_rows(
+        connection: sqlite3.Connection, pattern_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Each pattern's calls in sequence order, read one row per call.
+
+        The reference reading ``_pattern_calls`` must equal; it serves the page itself
+        when a stored value is not of its column's declared type.
+        """
+        calls: dict[str, list[dict[str, Any]]] = {}
+        for chunk_start in range(0, len(pattern_ids), 500):
+            chunk = pattern_ids[chunk_start : chunk_start + 500]
+            for call in connection.execute(
+                "SELECT ps.pattern_id, ps.sequence, ps.stop_id, s.name, s.latitude, "
+                "s.longitude, ps.pickup_type, ps.drop_off_type FROM pattern_stops ps "
+                "JOIN stops s ON s.stop_id=ps.stop_id "
+                f"WHERE ps.pattern_id IN ({','.join('?' * len(chunk))}) "
+                "ORDER BY ps.pattern_id, ps.sequence",
+                chunk,
+            ):
+                calls.setdefault(call["pattern_id"], []).append(
+                    {
+                        "stop_id": call["stop_id"],
+                        "name": call["name"],
+                        "latitude": call["latitude"],
+                        "longitude": call["longitude"],
+                        "pickup_type": call["pickup_type"],
+                        "drop_off_type": call["drop_off_type"],
+                    }
+                )
+        return calls
+
+    @classmethod
+    def _pattern_calls(
+        cls, connection: sqlite3.Connection, pattern_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Each pattern's calls in sequence order: what ``_pattern_call_rows`` returns.
+
+        A busy stop's page has thousands of calls at about a thousand distinct stops, and
+        the sqlite3 module hands the interpreter lock over once per row it steps. So the
+        calls arrive as one row per pattern (JSON arrays of the integer and text columns,
+        which SQLite's JSON carries exactly), each stop's name and position are read once,
+        and equal calls of the page are one shared dict: treat the result as read-only.
+        Positions are REAL, which JSON text does not carry exactly, so they come as values.
+        """
+        cursor = connection.cursor()
+        cursor.row_factory = None
+        grouped = []
+        for chunk_start in range(0, len(pattern_ids), 500):
+            chunk = pattern_ids[chunk_start : chunk_start + 500]
+            for pattern_id, *arrays in cursor.execute(
+                "SELECT pattern_id, json_group_array(sequence), json_group_array(stop_id), "
+                "json_group_array(pickup_type), json_group_array(drop_off_type) FROM ("
+                "SELECT pattern_id, sequence, stop_id, pickup_type, drop_off_type "
+                f"FROM pattern_stops WHERE pattern_id IN ({','.join('?' * len(chunk))}) "
+                "ORDER BY pattern_id, sequence) GROUP BY pattern_id",
+                chunk,
+            ):
+                sequences, stop_ids, pickups, drop_offs = map(json.loads, arrays)
+                if not (
+                    set(map(type, sequences)) <= _INTEGER
+                    and set(map(type, pickups)) <= _INTEGER
+                    and set(map(type, drop_offs)) <= _INTEGER
+                    and set(map(type, stop_ids)) <= _TEXT
+                ):
+                    return cls._pattern_call_rows(connection, pattern_ids)
+                if sequences != sorted(sequences):  # An aggregate's input order is not promised.
+                    order = sorted(range(len(sequences)), key=sequences.__getitem__)
+                    stop_ids = [stop_ids[index] for index in order]
+                    pickups = [pickups[index] for index in order]
+                    drop_offs = [drop_offs[index] for index in order]
+                grouped.append((pattern_id, stop_ids, pickups, drop_offs))
+        wanted = list(
+            dict.fromkeys(stop_id for _, stop_ids, _, _ in grouped for stop_id in stop_ids)
+        )
+        stops = {}
+        for chunk_start in range(0, len(wanted), 500):
+            chunk = wanted[chunk_start : chunk_start + 500]
+            for row in cursor.execute(
+                "SELECT stop_id, name, latitude, longitude FROM stops "
+                f"WHERE stop_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                stops[row[0]] = row
+        shared: dict[tuple, dict[str, Any] | None] = {}
+        calls: dict[str, list[dict[str, Any]]] = {}
+        for pattern_id, stop_ids, pickups, drop_offs in grouped:
+            pattern_calls = []
+            for key in zip(stop_ids, pickups, drop_offs, strict=True):
+                call = shared.get(key, shared)
+                if call is shared:  # First call of this kind on the page.
+                    stop = stops.get(key[0])
+                    call = shared[key] = stop and {
+                        "stop_id": key[0],
+                        "name": stop[1],
+                        "latitude": stop[2],
+                        "longitude": stop[3],
+                        "pickup_type": key[1],
+                        "drop_off_type": key[2],
+                    }
+                if call is not None:  # A call at a stop without a row was never listed.
+                    pattern_calls.append(call)
+            if pattern_calls:
+                calls[pattern_id] = pattern_calls
+        return calls
+
     def stop_lines(
         self,
         stop_id: str,
@@ -2145,28 +2253,7 @@ class ReferenceStore:
                     "ORDER BY route_id, pattern_id",
                     pattern_route_ids,
                 ).fetchall()
-                pattern_ids = [row["pattern_id"] for row in pattern_rows]
-                calls: dict[str, list[dict[str, Any]]] = {}
-                for chunk_start in range(0, len(pattern_ids), 500):
-                    chunk = pattern_ids[chunk_start : chunk_start + 500]
-                    for call in connection.execute(
-                        "SELECT ps.pattern_id, ps.sequence, ps.stop_id, s.name, s.latitude, "
-                        "s.longitude, ps.pickup_type, ps.drop_off_type FROM pattern_stops ps "
-                        "JOIN stops s ON s.stop_id=ps.stop_id "
-                        f"WHERE ps.pattern_id IN ({','.join('?' * len(chunk))}) "
-                        "ORDER BY ps.pattern_id, ps.sequence",
-                        chunk,
-                    ):
-                        calls.setdefault(call["pattern_id"], []).append(
-                            {
-                                "stop_id": call["stop_id"],
-                                "name": call["name"],
-                                "latitude": call["latitude"],
-                                "longitude": call["longitude"],
-                                "pickup_type": call["pickup_type"],
-                                "drop_off_type": call["drop_off_type"],
-                            }
-                        )
+                calls = self._pattern_calls(connection, [row["pattern_id"] for row in pattern_rows])
                 members = set(member_ids)
                 for row in pattern_rows:
                     stops = calls.get(row["pattern_id"], [])

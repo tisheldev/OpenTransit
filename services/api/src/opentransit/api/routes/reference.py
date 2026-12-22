@@ -82,20 +82,84 @@ def _public(value):
     return value
 
 
+# ``json.dumps`` with Starlette's ``JSONResponse.render`` settings builds this encoder on
+# every call; one instance encodes the same text (it keeps no state between calls).
+_encode = json.JSONEncoder(
+    ensure_ascii=False,
+    allow_nan=False,
+    indent=None,
+    separators=(",", ":"),
+    default=jsonable_encoder,
+).encode
+
+
 def _render(value) -> bytes:
     """``JSONResponse.render`` (Starlette's exact encoder settings) of ``value``.
 
     Any value the standard encoder cannot handle goes through ``jsonable_encoder`` first,
     as the whole payload did before.
     """
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        allow_nan=False,
-        indent=None,
-        separators=(",", ":"),
-        default=jsonable_encoder,
-    ).encode("utf-8")
+    return _encode(value).encode("utf-8")
+
+
+def _render_items(items) -> bytes:
+    return _render(_public(items))
+
+
+def _ends_with_list(value, key: str) -> bool:
+    return (
+        type(value) is dict
+        and bool(value)
+        and next(reversed(value)) == key
+        and (type(value[key]) is list)
+    )
+
+
+def _with_elements(holder: dict, key: str, elements) -> str:
+    """The text of ``holder``, whose last member ``key`` is a list, from its elements' texts.
+
+    An object's text is its members' texts in order, so the nested array can be joined
+    from texts rendered elsewhere: ``…,"key":[`` + elements + ``]}``. A holder whose
+    public form does not end with that member is rendered whole.
+    """
+    shell = _encode(_public({**holder, key: []}))
+    if not shell.endswith(f'"{key}":[]}}'):
+        return _encode(_public(holder))
+    return shell[:-2] + ",".join(elements) + "]}"
+
+
+def _render_stop_lines(items) -> bytes:
+    """``_render(_public(items))`` of a stop's lines page, each distinct call encoded once.
+
+    The page lists every pattern's calls, and the store returns equal calls as one shared
+    dict (about a third as many dicts as calls at a busy stop). A call's text depends only
+    on the dict, so it is rendered when first met and reused by identity; ``items`` keeps
+    every call alive meanwhile, so an identity names one dict. Routes and patterns are
+    rendered around their nested lists, and any other shape as before.
+    """
+    if type(items) is not list:
+        return _render_items(items)
+    call_texts: dict[int, str] = {}
+
+    def call_text(call) -> str:
+        if type(call) is not dict:
+            return _encode(_public(call))
+        text = call_texts.get(id(call))
+        if text is None:
+            text = call_texts[id(call)] = _encode(_public(call))
+        return text
+
+    def pattern_text(pattern) -> str:
+        if _ends_with_list(pattern, "stops"):
+            return _with_elements(pattern, "stops", map(call_text, pattern["stops"]))
+        return _encode(_public(pattern))
+
+    def route_text(route) -> str:
+        if _ends_with_list(route, "patterns"):
+            return _with_elements(route, "patterns", map(pattern_text, route["patterns"]))
+        return _encode(_public(route))
+
+    return ("[" + ",".join(map(route_text, items)) + "]").encode("utf-8")
 
 
 class _RenderedJSON(JSONResponse):
@@ -108,7 +172,7 @@ class _RenderedJSON(JSONResponse):
 def reference_router(clock, problem) -> APIRouter:
     router = APIRouter()
 
-    def compute(reference, operation, paginated: bool):
+    def compute(reference, operation, paginated: bool, render_items=_render_items):
         """The rendered (data, page) fragments of a success, or the failure's name.
 
         Only the read itself maps to a problem; a rendering error still propagates.
@@ -123,10 +187,18 @@ def reference_router(clock, problem) -> APIRouter:
             return "missing"
         if paginated:
             page = _render({"nextCursor": data["next_cursor"]})
-            return _render(_public(data["items"])), b',"page":' + page
+            return render_items(data["items"]), b',"page":' + page
         return _render(_public(data)), b""
 
-    async def serve(request: Request, key, operation, *, paginated=False, cursor=None):
+    async def serve(
+        request: Request,
+        key,
+        operation,
+        *,
+        paginated=False,
+        cursor=None,
+        render_items=_render_items,
+    ):
         """Serve one reference read; ``key`` is every validated parameter of the request.
 
         A cached fragment is served on the event loop (no SQLite, no thread hand-off); a
@@ -145,7 +217,9 @@ def reference_router(clock, problem) -> APIRouter:
         cache = getattr(reference, "response_cache", None)
         fragments = cache.get(key) if cache is not None else None
         if fragments is None:
-            fragments = await run_in_threadpool(compute, reference, operation, paginated)
+            fragments = await run_in_threadpool(
+                compute, reference, operation, paginated, render_items
+            )
             if fragments == "invalid":
                 code = "INVALID_CURSOR" if cursor else "INVALID_REQUEST"
                 return problem(request, 422, code, "Check the declared selectors and pagination.")
@@ -257,6 +331,7 @@ def reference_router(clock, problem) -> APIRouter:
             lambda ref: ref.stop_lines(stop_id, limit, cursor, patterns == "all"),
             paginated=True,
             cursor=cursor,
+            render_items=_render_stop_lines,
         )
 
     def position(request: Request, lat: float | None, lon: float | None):
