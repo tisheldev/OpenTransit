@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import zipfile
 from array import array
@@ -1161,7 +1162,8 @@ class _TranslationIndex:
             "priority DESC, translation_id",
             (table_name, field_name),
         ):
-            lang = lang.casefold()
+            # A handful of language tags repeat on every row: one shared string each.
+            lang = sys.intern(lang.casefold())
             self.by_record.setdefault(record_id, {}).setdefault(lang, translation)
             if record_id == "" and field_value is not None:
                 self.by_value.setdefault(field_value, {}).setdefault(lang, translation)
@@ -1172,6 +1174,17 @@ class _TranslationIndex:
             for lang, translation in self.by_value.get(source_value, {}).items():
                 translations.setdefault(lang, translation)
         return translations
+
+    def stop_translations(self, source_id: str, name: str | None) -> dict[str, str]:
+        """A search candidate's translations: its own rows first, then the rows for its name.
+
+        ``resolve`` for every stop with a source ID. The index files the feed's by-name rows
+        under the empty record ID as well, which is not a stop: a stop whose source ID is
+        empty has no rows of its own and takes only the ones for its name.
+        """
+        if source_id:
+            return self.resolve(source_id, name)
+        return dict(self.by_value.get(name, {})) if name is not None else {}
 
 
 class ResponseCache:
@@ -1225,7 +1238,7 @@ class ResponseCache:
         return len(self._entries)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _StopRef:
     stop_id: str
     source_id: str
@@ -1363,7 +1376,17 @@ class ReferenceStore:
                     pair: _TranslationIndex(connection, *pair) for pair in SERVED_TRANSLATIONS
                 }
                 self._stop_refs, self.stop_points = self._load_stop_refs(connection)
-                self._stop_facets = load_stop_facets(connection, route_type_mode)
+                # Keyed by the lookup's own ID strings (same order, equal keys): one copy
+                # of every stop ID is kept for the store instead of one per index.
+                refs = self._stop_refs
+                self._stop_facets = {
+                    (
+                        ref.stop_id
+                        if (ref := refs.get(stop_id)) is not None and ref.stop_id == stop_id
+                        else stop_id
+                    ): facets
+                    for stop_id, facets in load_stop_facets(connection, route_type_mode).items()
+                }
         finally:
             connection.close()
         # A composed public generation can reuse these immutable bytes. Verify
@@ -1871,6 +1894,8 @@ class ReferenceStore:
                 )
             }
             localities_by_stop: dict[str, list[str]] = {}
+            # A few hundred localities are named once per stop: one shared string each.
+            locality_keys: dict[str, str] = {}
             for stop_id, locality_key in (
                 connection.execute(
                     "SELECT stop_id, locality_id FROM stop_localities ORDER BY stop_id, locality_id"
@@ -1878,40 +1903,27 @@ class ReferenceStore:
                 if self.has_localities
                 else ()
             ):
-                localities_by_stop.setdefault(stop_id, []).append(locality_key)
-            stops_by_source_id = {row["source_id"]: row for row in rows}
-            source_ids_by_name: dict[str, list[str]] = {}
-            for row in rows:
-                if row["name"] is not None:
-                    source_ids_by_name.setdefault(row["name"], []).append(row["source_id"])
-            translations: dict[str, dict[str, str]] = {}
-            for row in connection.execute(
-                "SELECT record_id, field_value, lang, translation "
-                "FROM translations "
-                "WHERE table_name='stops' AND field_name='stop_name' "
-                "AND (record_sub_id IS NULL OR record_sub_id='') "
-                "ORDER BY CASE WHEN record_id<>'' THEN 0 ELSE 1 END, "
-                "priority DESC, translation_id"
-            ):
-                record_id = row["record_id"]
-                if record_id:
-                    target_ids = (record_id,) if record_id in stops_by_source_id else ()
-                else:
-                    target_ids = source_ids_by_name.get(row["field_value"], ())
-                for source_id in target_ids:
-                    translations.setdefault(source_id, {}).setdefault(
-                        row["lang"].casefold(), row["translation"]
-                    )
-        return [
-            {
-                **self._stop_item(row),
-                "translations": translations.get(row["source_id"], {}),
-                "route_count": route_counts.get(row["stop_id"], 0),
-                "rail": row["stop_id"] in rail_stop_ids,
-                "locality_ids": localities_by_stop.get(row["stop_id"], []),
-            }
-            for row in rows
-        ]
+                localities_by_stop.setdefault(stop_id, []).append(
+                    locality_keys.setdefault(locality_key, locality_key)
+                )
+        # The stop-name translations are the ones stop() serves, from the index this store
+        # already holds: the same rows in the same order, so the same first translation per
+        # language, without a second copy of every translated name. The ID strings are the
+        # stop lookup's own.
+        names = self._translation_index[("stops", "stop_name")]
+        refs = self._stop_refs
+        candidates = []
+        for row in rows:
+            item = self._stop_item(row)
+            ref = refs.get(item["stop_id"])
+            if ref is not None and ref.stop_id == item["stop_id"]:
+                item["stop_id"], item["source_id"] = ref.stop_id, ref.source_id
+            item["translations"] = names.stop_translations(item["source_id"], item["name"])
+            item["route_count"] = route_counts.get(item["stop_id"], 0)
+            item["rail"] = item["stop_id"] in rail_stop_ids
+            item["locality_ids"] = localities_by_stop.get(item["stop_id"], [])
+            candidates.append(item)
+        return candidates
 
     def search_localities(self) -> list[dict[str, Any]]:
         """Localities with their searchable names and representative point (no polygons).

@@ -165,3 +165,30 @@ def test_token_memo_is_bounded_when_no_token_matches_anything(monkeypatch):
         )
         assert held <= charged, "the charge must cover the text and the row list"
     assert len(index._token_memo) < 40
+
+
+def test_superset_memo_is_bounded_by_the_bytes_of_its_row_lists(monkeypatch):
+    """The commonest short queries match most stops: 64 of them must not all be kept."""
+    index = _SearchIndex(_random_rows())
+    reference = _SearchIndex(_random_rows())
+    reference.short_literal._memo = _NeverRemembers()
+    monkeypatch.setattr(stop_search_module, "_SUPERSET_MEMO_BYTES", 400)
+    hebrew = "אבגדהוזחטיכלמנ"
+    queries = [first + second for first in hebrew + "abcde" for second in hebrew[:6] + "ae "] * 2
+    for query in queries:
+        query = query.strip()
+        answer = index.short_literal.superset(query)
+        assert list(answer) == list(reference.short_literal.superset(query))
+        memo = index.short_literal._memo
+        held = sum(len(rows) * rows.itemsize for rows in memo.values())
+        assert index.short_literal._memo_bytes == held
+        assert held <= 400 or len(memo) == 1
+        assert len(memo) <= stop_search_module._SUPERSET_MEMO_ENTRIES
+        assert query in memo, "the newest answer stays"
+    assert len(set(queries)) > stop_search_module._SUPERSET_MEMO_ENTRIES
+    assert len(index.short_literal._memo) < stop_search_module._SUPERSET_MEMO_ENTRIES // 2
+
+
+class _NeverRemembers(dict):
+    def __setitem__(self, key, value):
+        pass

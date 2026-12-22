@@ -329,6 +329,10 @@ _WORD_START = re.compile(r"(?<!\S)\S{1,2}")
 _LABEL_SEPARATOR = "\n"
 # Level-4 (substring) row lists computed on demand and kept for repeats.
 _SUPERSET_MEMO_ENTRIES = 64
+# A superset is four bytes a matching row: a few KiB for most queries, up to 141 KiB for
+# one inside a label of every stop. 64 ordinary ones are under half a MiB; this budget
+# stops 64 of the commonest two-letter queries from holding 5 MiB in each pass.
+_SUPERSET_MEMO_BYTES = 2 * 1024 * 1024
 # Trigram-index row lists kept per token: a typeahead repeats every earlier word on each
 # keystroke, and the strict, folded and partial passes probe the same tokens. Bounded by
 # the memory held, not by entries: one common token lists every stop (4 bytes a row), and
@@ -425,6 +429,7 @@ class _PassIndex:
             label + _LABEL_SEPARATOR for row_labels in labels for label in row_labels
         )
         self._memo: dict[str, array] = {}
+        self._memo_bytes = 0
         self._memo_lock = threading.Lock()
 
     def levels_for(self, query: str) -> list[tuple[int, Callable[[], Iterable[int]]]]:
@@ -460,9 +465,16 @@ class _PassIndex:
         if code_rows is not None:
             rows = array("I", sorted(set(rows).union(code_rows)))
         with self._memo_lock:
-            if len(self._memo) >= _SUPERSET_MEMO_ENTRIES:
-                self._memo.pop(next(iter(self._memo)), None)
-            self._memo[query] = rows
+            memo = self._memo
+            if query not in memo:
+                memo[query] = rows
+                self._memo_bytes += len(rows) * rows.itemsize
+                # Oldest first, as before; the newest answer always stays.
+                while len(memo) > 1 and (
+                    len(memo) > _SUPERSET_MEMO_ENTRIES or self._memo_bytes > _SUPERSET_MEMO_BYTES
+                ):
+                    dropped = memo.pop(next(iter(memo)))
+                    self._memo_bytes -= len(dropped) * dropped.itemsize
         return rows
 
     def scores(self, query: str) -> dict[int, int]:
@@ -566,6 +578,14 @@ class _SearchIndex:
         self.compact: list[list[str]] = []
         self.codes: list[str] = []
         self.importance: list[int] = []
+        # Stops share names (the two sides of a street, the platforms of a station) and
+        # most labels fold to themselves: equal label, city and display strings are kept
+        # once for the whole index. The lists hold the same values in the same order.
+        shared: dict[str, str] = {}
+
+        def share(texts: list[str]) -> list[str]:
+            return [shared.setdefault(text, text) for text in texts]
+
         for row in rows:
             raw = [row.get("name"), *row["translations"].values(), row.get("description")]
             normalized = [n for value in raw if value and (n := normalize_label(value))]
@@ -574,18 +594,20 @@ class _SearchIndex:
                 if row.get("rail") and row.get("location_type") != 1
                 else None
             )
-            self.labels.append(_label_variants(normalized, rail_names))
-            self.folded.append(_folded_labels(self.labels[-1]))
+            self.labels.append(share(_label_variants(normalized, rail_names)))
+            self.folded.append(share(_folded_labels(self.labels[-1])))
             self.coverage_labels.append(list(dict.fromkeys([*self.labels[-1], *self.folded[-1]])))
             # Only multi-word Latin labels differ from their folded form once joined.
             self.compact.append(
-                list(
-                    dict.fromkeys(
-                        key
-                        for label in self.labels[-1]
-                        if label.isascii()
-                        and " " in label
-                        and len(key := compact_key(label)) >= _COMPACT_MIN_CHARS
+                share(
+                    list(
+                        dict.fromkeys(
+                            key
+                            for label in self.labels[-1]
+                            if label.isascii()
+                            and " " in label
+                            and len(key := compact_key(label)) >= _COMPACT_MIN_CHARS
+                        )
                     )
                 )
             )
@@ -596,7 +618,10 @@ class _SearchIndex:
                 for child in self.children_by_parent.get(row["stop_id"], [])
             )
             self.importance.append(routes)
-        self.city_of = [_stop_city(row) for row in rows]
+        self.city_of = [
+            shared.setdefault(city, city) if (city := _stop_city(row)) is not None else None
+            for row in rows
+        ]
         by_city: dict[str, list[int]] = {}
         for row_index, city in enumerate(self.city_of):
             if city:
@@ -628,27 +653,29 @@ class _SearchIndex:
         # Guarded by ``lock``, like the connection whose answers it keeps.
         self._token_memo: OrderedDict[str, array] = OrderedDict()
         self._token_memo_bytes = 0
+        # The trigram tables hold the index only (contentless, no per-row sizes): a match
+        # is a rowid, and these arrays give the candidate that rowid's label belongs to.
+        # Which rows match is decided by the index alone, so the answers are the ones the
+        # table gave when it also stored each label's text and candidate number, at less
+        # than half the memory and without a content lookup per matching label.
+        self._label_rows = array("I")
+        self._compact_label_rows = array("I")
         self.connection.execute(
-            "CREATE VIRTUAL TABLE labels USING fts5(candidate_index UNINDEXED, "
-            "label, tokenize='trigram')"
+            "CREATE VIRTUAL TABLE labels USING fts5("
+            "label, content='', columnsize=0, tokenize='trigram')"
         )
-        values = [
-            (index, label)
-            for index, (labels, folded) in enumerate(zip(self.labels, self.folded, strict=True))
-            for label in dict.fromkeys([*labels, *folded])
-        ]
-        values.extend((index, code) for index, code in enumerate(self.codes) if code)
         self.connection.executemany(
-            "INSERT INTO labels(candidate_index, label) VALUES (?, ?)", values
+            "INSERT INTO labels(rowid, label) VALUES (?, ?)",
+            enumerate(self._label_texts(self._label_rows), 1),
         )
         # Compact keys live in their own table so ordinary probes stay as cheap as before.
         self.connection.execute(
-            "CREATE VIRTUAL TABLE compact_labels USING fts5(candidate_index UNINDEXED, "
-            "label, tokenize='trigram')"
+            "CREATE VIRTUAL TABLE compact_labels USING fts5("
+            "label, content='', columnsize=0, tokenize='trigram')"
         )
         self.connection.executemany(
-            "INSERT INTO compact_labels(candidate_index, label) VALUES (?, ?)",
-            [(index, key) for index, keys in enumerate(self.compact) for key in keys],
+            "INSERT INTO compact_labels(rowid, label) VALUES (?, ?)",
+            enumerate(self._compact_texts(self._compact_label_rows), 1),
         )
         # One- and two-character queries are answered from these maps instead of scoring
         # every row, other queries are scored from their blobs over fewer candidate rows,
@@ -659,11 +686,28 @@ class _SearchIndex:
         self.short_folded: _PassIndex | None = _PassIndex(self.folded, None, ascii_only=True)
         # Rows whose code holds a space: the only codes a multi-token query can match.
         self.spaced_code_rows = [index for index, code in enumerate(self.codes) if " " in code]
-        self._index_row_statics()
+        self._index_row_statics(shared)
         # Complete results of this generation only; released with the index.
         self.results = ResultCache(STOP_RESULT_CACHE_ENTRIES, STOP_RESULT_CACHE_BYTES)
 
-    def _index_row_statics(self) -> None:
+    def _label_texts(self, owners: array) -> Iterator[str]:
+        """Every text of the trigram table in rowid order; ``owners`` gets each one's row."""
+        for index, (labels, folded) in enumerate(zip(self.labels, self.folded, strict=True)):
+            for label in dict.fromkeys([*labels, *folded]):
+                owners.append(index)
+                yield label
+        for index, code in enumerate(self.codes):
+            if code:
+                owners.append(index)
+                yield code
+
+    def _compact_texts(self, owners: array) -> Iterator[str]:
+        for index, keys in enumerate(self.compact):
+            for key in keys:
+                owners.append(index)
+                yield key
+
+    def _index_row_statics(self, shared: dict[str, str]) -> None:
         """Per-row facts the bounded short-query ranking reads instead of row dicts."""
         rows, position = self.rows, self.position
         self.row_sid = [row["source_id"] for row in rows]
@@ -703,7 +747,8 @@ class _SearchIndex:
             for row in rows:
                 shown = _display(row, language)[0]
                 if (norm := memo.get(shown)) is None:
-                    norm = memo[shown] = normalize_label(shown)
+                    norm = normalize_label(shown)
+                    norm = memo[shown] = shared.setdefault(norm, norm)
                 names.append(norm)
             self.display_norm[language] = names
 
@@ -716,10 +761,14 @@ class _SearchIndex:
         index_of = {item["locality_id"]: number for number, item in enumerate(localities)}
         members: dict[int, list[int]] = {}
         self.row_localities: list[frozenset[int]] = []
+        # Thousands of stops lie in the same locality (or in none): one set per distinct
+        # membership instead of one per stop.
+        memberships: dict[frozenset[int], frozenset[int]] = {}
         for row_index, row in enumerate(self.rows):
             held = frozenset(
                 index_of[key] for key in row.get("locality_ids") or () if key in index_of
             )
+            held = memberships.setdefault(held, held)
             self.row_localities.append(held)
             for number in held:
                 members.setdefault(number, []).append(row_index)
@@ -741,11 +790,11 @@ class _SearchIndex:
     def _compact_rows(self, key: str) -> list[int]:
         escaped = key.replace('"', '""')
         with self.lock:
-            rows = self.connection.execute(
-                "SELECT DISTINCT candidate_index FROM compact_labels WHERE label MATCH ?",
-                (f'"{escaped}"',),
+            found = self.connection.execute(
+                "SELECT rowid FROM compact_labels WHERE label MATCH ?", (f'"{escaped}"',)
             ).fetchall()
-        return sorted(int(row[0]) for row in rows)
+        owners = self._compact_label_rows
+        return sorted({owners[rowid - 1] for (rowid,) in found})
 
     def _token_rows(self, token: str) -> array:
         """Ascending rows whose labels match ``token`` in the trigram index; hold ``lock``.
@@ -759,10 +808,10 @@ class _SearchIndex:
             return rows
         escaped = token.replace('"', '""')
         found = self.connection.execute(
-            "SELECT DISTINCT candidate_index FROM labels WHERE label MATCH ?",
-            (f'"{escaped}"',),
+            "SELECT rowid FROM labels WHERE label MATCH ?", (f'"{escaped}"',)
         )
-        rows = array("I", sorted({int(row[0]) for row in found}))
+        owners = self._label_rows
+        rows = array("I", sorted({owners[rowid - 1] for (rowid,) in found}))
         memo[token] = rows
         self._token_memo_bytes += _token_memo_cost(token, rows)
         while self._token_memo_bytes > _TOKEN_MEMO_BYTES and len(memo) > 1:
