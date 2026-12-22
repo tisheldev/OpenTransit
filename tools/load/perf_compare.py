@@ -136,6 +136,48 @@ def report(paths: list, output: Path | None = None, noise: float = 0.03) -> dict
             else "by ranges"
         )
         print(f"{label}: compared {how}")
+    out["images"] = []
+    for label, item in zip(labels, files, strict=True):
+        image = item.get("image") or {}
+        facts = {
+            "label": label, "image": image.get("image"), "imageId": image.get("imageId"),
+            "ownTree": bool(image.get("tree")), "git": image.get("git"),
+            "envOfInterest": image.get("envOfInterest"), "packages": image.get("packages"),
+        }  # fmt: skip
+        out["images"].append(facts)
+        print(
+            f"{label}: image {facts['image']} "
+            f"({'built from its own tree' if facts['ownTree'] else 'shared image, source replaced'})"
+            f", env {facts['envOfInterest']}, packages {facts['packages']}"
+        )
+    if (
+        len({json.dumps(f["packages"], sort_keys=True) for f in out["images"]}) > 1
+        or len({json.dumps(f["envOfInterest"], sort_keys=True) for f in out["images"]})
+        > 1
+    ):
+        print("NOTE: the sources differ in packages or image environment (see above)")
+    if len(files) > 1 and not all(f["ownTree"] for f in out["images"]):
+        print(
+            "NOTE: at least one source ran on a shared image with only its Python source "
+            "replaced: its dependencies and image environment are not its own"
+        )
+    repeated = sorted(
+        {
+            f"{item['label']} {name}"
+            for item in files
+            for name, row in item.get("summary", {})
+            .get("maxSustainableRps", {})
+            .items()
+            if row.get("requestsRepeated")
+        }
+    )
+    if repeated:
+        print(
+            "NOTE: these ladders sent more requests than their pools hold, so requests "
+            "repeated (cheaper than real traffic on a caching server; an upper bound): "
+            + ", ".join(repeated)
+        )
+    out["laddersWithRepeatedRequests"] = repeated
     if any(out["shakedown"]):
         print(
             "NOTE: at least one file is a SHAKEDOWN run; its numbers are not publishable"

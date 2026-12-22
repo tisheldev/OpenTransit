@@ -169,6 +169,148 @@ def git_commit(path: Path) -> dict:
     }
 
 
+# Packages whose versions decide how the server behaves on the wire and what it costs.
+TREE_PACKAGES = ("uvicorn", "uvloop", "httptools", "h11", "httpx", "httpcore", "anyio",
+                 "starlette", "fastapi", "pydantic", "pydantic-core", "orjson")  # fmt: skip
+TREE_INPUTS = {
+    "services/api": ("Dockerfile", ".dockerignore", ".python-version", "pyproject.toml",
+                     "uv.lock", "src"),
+    "apps/web": ("package.json", "package-lock.json", "tsconfig.json", "vite.config.ts",
+                 "index.html", "public", "src"),
+}  # fmt: skip
+EXPORT_MARKER = "EXPORTED_FROM.json"
+
+
+def image_facts(reference: str) -> dict:
+    """What an API image is: id, environment, command and the versions that matter."""
+    raw = json.loads(docker("image", "inspect", reference).stdout)[0]
+    env = dict(item.split("=", 1) for item in raw["Config"].get("Env") or [])
+    code = (
+        "import importlib.metadata as m, json, sys\n"
+        "def v(n):\n"
+        "    try: return m.version(n)\n"
+        "    except m.PackageNotFoundError: return None\n"
+        f"print(json.dumps({{'python': sys.version.split()[0], "
+        f"'packages': {{n: v(n) for n in {TREE_PACKAGES!r}}}}}))"
+    )
+    proc = docker(
+        "run", "--rm", "--network", "none", "--entrypoint", "/app/.venv/bin/python",
+        reference, "-c", code, check=False,
+    )  # fmt: skip
+    versions = (
+        json.loads(proc.stdout)
+        if proc.returncode == 0
+        else {"error": proc.stderr[-400:]}
+    )
+    return {
+        "image": reference, "imageId": raw["Id"], "repoDigests": raw.get("RepoDigests"),
+        "created": raw.get("Created"), "cmd": raw["Config"].get("Cmd"),
+        "user": raw["Config"].get("User"), "env": env,
+        "envOfInterest": {
+            key: value for key, value in sorted(env.items())
+            if key.startswith(("UVICORN_", "MALLOC_", "PYTHON", "UV_", "OPENTRANSIT_"))
+        },
+        "labels": raw["Config"].get("Labels"),
+    } | versions  # fmt: skip
+
+
+def tree_content_sha256(tree: Path) -> tuple[str, int]:
+    """Hash of everything the API image is built from (the Dockerfile's two contexts)."""
+    digest, count = hashlib.sha256(), 0
+    skip = {"__pycache__", "node_modules", "dist", ".venv"}
+    for base, names in TREE_INPUTS.items():
+        for name in names:
+            root = tree / base / name
+            files = [root] if root.is_file() else sorted(
+                path for path in root.rglob("*")
+                if path.is_file() and not skip.intersection(path.parts)
+            ) if root.is_dir() else []  # fmt: skip
+            for path in files:
+                digest.update(path.relative_to(tree).as_posix().encode())
+                digest.update(b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                count += 1
+    return digest.hexdigest(), count
+
+
+def export_tree(commit: str, out: Path) -> dict:
+    """``git archive`` of one commit's ``services/api`` and ``apps/web`` into a new directory
+    (the inputs of its API image), with a marker file naming the commit."""
+    import io
+    import tarfile
+
+    if out.exists():
+        raise SystemExit(f"{out} exists; an export is never overwritten")
+    full = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", f"{commit}^{{commit}}"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()  # fmt: skip
+    data = subprocess.run(
+        ["git", "-C", str(REPO), "archive", "--format=tar", full, "services/api", "apps/web"],
+        capture_output=True, check=True,
+    ).stdout  # fmt: skip
+    out.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        archive.extractall(out, filter="data")
+    content, count = tree_content_sha256(out)
+    marker = {"commit": full, "exportedUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "contentSha256": content, "files": count}  # fmt: skip
+    (out / EXPORT_MARKER).write_text(json.dumps(marker, indent=1), encoding="utf-8")
+    return marker | {"tree": str(out)}
+
+
+def build_tree_image(tree: Path) -> dict:
+    """The API image of one tree, built from that tree's own ``services/api/Dockerfile``
+    and ``uv.lock`` exactly as production builds it (``apps/web`` as the named context).
+
+    Two sources that differ in dependencies or image environment (an event loop package, a
+    ``UVICORN_*`` or ``MALLOC_*`` variable) are only compared fairly when each runs in its
+    own image. ``tree`` is a repository checkout or an ``export`` directory. The tag is
+    ``ot-perf-tree:<commit12>-<content12>``: the commit and a hash of every build input, so
+    an uncommitted change gets its own image; an existing tag is reused.
+    """
+    tree = Path(tree).resolve()
+    api, web = tree / "services" / "api", tree / "apps" / "web"
+    for path in (api / "Dockerfile", api / "uv.lock", api / "src" / "opentransit", web):
+        if not path.exists():
+            raise SystemExit(f"--tree {tree}: {path} is missing")
+    content, count = tree_content_sha256(tree)
+    marker = tree / EXPORT_MARKER
+    if marker.is_file():
+        exported = json.loads(marker.read_text(encoding="utf-8"))
+        git = {"commit": exported["commit"], "dirty": exported["contentSha256"] != content,
+               "export": True}  # fmt: skip
+    else:
+        git = git_commit(tree)
+        proc = subprocess.run(
+            ["git", "-C", str(tree), "status", "--porcelain", "--", "services/api", "apps/web"],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        git["dirty"] = bool(proc.stdout.strip())
+    tag = f"ot-perf-tree:{(git.get('commit') or 'nogit')[:12]}-{content[:12]}"
+    info = {"tree": str(tree), "git": git, "contentSha256": content, "contentFiles": count,
+            "dockerfileSha256": sha256_bytes((api / "Dockerfile").read_bytes()),
+            "lockSha256": sha256_bytes((api / "uv.lock").read_bytes()), "built": False}  # fmt: skip
+    if not exists("image", tag):
+        started = time.time()
+        print(f"building {tag} from {api / 'Dockerfile'} ...", flush=True)
+        proc = subprocess.run(
+            ["docker", "build", "--build-context", f"web={web}", "--label",
+             "ot-perf-harness=tree", "--label", f"ot-perf-tree-content={content}",
+             "-t", tag, str(api)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=ENV | {"DOCKER_BUILDKIT": "1"}, timeout=3600, check=False,
+        )  # fmt: skip
+        if proc.returncode != 0:
+            raise SystemExit(f"docker build of {tree} failed:\n{proc.stderr[-4000:]}")
+        info["built"], info["buildSeconds"] = True, round(time.time() - started, 1)
+    return info | image_facts(tag)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def build_source_image(src: Path, base: str) -> dict:
     """Bake ``src/opentransit`` into ``base`` where the production image installs the package."""
     src = Path(src).resolve()
@@ -691,6 +833,11 @@ def main() -> int:
     status = sub.add_parser("status")
     shape(status)
 
+    export = sub.add_parser("export", help="git archive of a commit's image inputs")
+    export.add_argument("--commit", required=True)
+    export.add_argument("--out", required=True, type=Path)
+    image = sub.add_parser("image", help="build (or find) the API image of a tree")
+    image.add_argument("--tree", required=True, type=Path)
     cal = sub.add_parser("calibrate")
     cal.add_argument("--cpu", default="2")
 
@@ -724,6 +871,10 @@ def main() -> int:
         stack_down(args.stack, args.volumes, args.images, args.state_dir)
     elif args.cmd == "status":
         print(json.dumps(load_state(args.stack, args.state_dir), indent=1))
+    elif args.cmd == "export":
+        print(json.dumps(export_tree(args.commit, args.out), indent=1))
+    elif args.cmd == "image":
+        print(json.dumps(build_tree_image(args.tree), indent=1))
     elif args.cmd == "calibrate":
         print(json.dumps(calibrate(args.cpu), indent=1))
     return 0

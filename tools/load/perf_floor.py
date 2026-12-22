@@ -218,6 +218,13 @@ def run(args) -> int:
         raise SystemExit(f"{path} exists; evidence is never overwritten")
     corpus = Path(args.corpus)
     state = perf_stack.load_state(args.stack)
+    if bool(args.src) == bool(args.tree):
+        raise SystemExit("give the source as --src or as --tree")
+    base_image = None  # None: the image the stack's API currently builds on
+    if args.tree:
+        tree_image = perf_stack.build_tree_image(Path(args.tree))
+        base_image = tree_image["image"]
+        args.src = str(Path(args.tree) / "services" / "api" / "src")
     gen = state["names"]["gen"]
     here = Path(__file__).resolve().parent
     perf_stack.push_tools(args.stack)
@@ -269,7 +276,7 @@ def run(args) -> int:
     try:
         perf_run.say("capture: API restarted behind the recording proxies")
         state = perf_stack.api_swap(
-            args.stack, args.src, verify=False,
+            args.stack, args.src, verify=False, base_image=base_image,
             env=[f"OPENTRANSIT_MOTIS_URL=http://127.0.0.1:{PROXIES['motis'][0]}",
                  f"OPENTRANSIT_PHOTON_URL=http://127.0.0.1:{PROXIES['photon'][0]}",
                  "OPENTRANSIT_PROBE=/run/opentransit/probe-proxy.json"],
@@ -298,8 +305,11 @@ def run(args) -> int:
     finally:
         docker("exec", gen, python, "/work/perf_floor.py", "stop-proxies", check=False)
         perf_run.say("API restarted without the proxies")
-        state = perf_stack.api_swap(args.stack, args.src, verify=False, env=[])
+        state = perf_stack.api_swap(
+            args.stack, args.src, verify=False, env=[], base_image=base_image
+        )
     evidence["source"], evidence["stack"] = state["source"], state["config"]
+    evidence["image"] = perf_stack.image_facts(state["config"]["base_image"])
     evidence["calibration"] = [perf_stack.calibrate(state["config"]["cpuset"])]
     runner_args = argparse.Namespace(
         stack=args.stack, corpus=str(corpus), connections=256, timeout=5.0, workers=1,
@@ -523,7 +533,12 @@ def main() -> int:
         "run", help="capture, then measure engines alone and the full stack"
     )
     one.add_argument("--stack", default="h1")
-    one.add_argument("--src", required=True)
+    one.add_argument(
+        "--src", help="services/api/src (on the stack's current API image)"
+    )
+    one.add_argument(
+        "--tree", help="checkout or export: its own image, as perf_run --tree"
+    )
     one.add_argument("--label", default="base")
     one.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v1")
     one.add_argument("--out", default="C:/ot/perf/harness/evidence")

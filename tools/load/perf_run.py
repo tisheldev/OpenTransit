@@ -9,6 +9,10 @@ both; the order alternates (A,B then B,A ...) because whichever goes first meets
 that have not yet seen that repetition's requests, and both get the same requests and seed
 within a repetition. ``perf_compare.py`` then compares them pairwise by repetition.
 
+    # Sources are given as trees for anything official: ``--tree DIR`` (a checkout, or a
+    # commit's ``perf_stack.py export``) builds that tree's own image from its Dockerfile and
+    # lock, so dependencies and image environment belong to the source. ``--src DIR`` only
+    # replaces the Python package on ``--image`` (quick checks of source-only changes).
     # baseline alone (official: quiet machine, no other containers on the CPUs)
     uv run --project services/api --locked python tools/load/perf_run.py \
         --label base --src C:/ot/perf/base/services/api/src \
@@ -277,6 +281,26 @@ class Runner:
                 "startedAt": state.get("StartedAt"), "finishedAt": state.get("FinishedAt"),
             }  # fmt: skip
         return out
+
+    def api_container(self) -> dict:
+        """The running API container as started: image, resolved environment, command, and
+        whether the server process has uvloop loaded (asked once, before any measuring)."""
+        name = self.state["names"]["api"]
+        raw = json.loads(docker("inspect", name).stdout)[0]
+        env = dict(item.split("=", 1) for item in raw["Config"].get("Env") or [])
+        loaded = docker(
+            "exec", name, "sh", "-c",
+            "cat /proc/[0-9]*/maps 2>/dev/null | grep -c -m1 uvloop; true", check=False,
+        )  # fmt: skip
+        return {
+            "image": raw["Config"].get("Image"), "imageId": raw.get("Image"),
+            "command": raw["Config"].get("Cmd"),
+            "env": {
+                key: value for key, value in sorted(env.items())
+                if key.startswith(("UVICORN_", "MALLOC_", "PYTHON", "OPENTRANSIT_", "OT_PERF_"))
+            },
+            "uvloopLoaded": loaded.stdout.strip() not in ("", "0"),
+        }  # fmt: skip
 
     def memory(self) -> dict:
         """Cgroup memory of each container now and its high-water since the container
@@ -934,6 +958,22 @@ def summarize(evidence: dict) -> dict:
             default=None,
         )
         item["disturbed"] = (item["otherLoadOnMeasurementCpusMax"] or 0) > 0.05
+        # A pool shorter than what a ladder sends is repeated. Against a server that caches
+        # answers, repeated requests are cheaper than real traffic: such a rate is an upper
+        # bound for the mix as real clients send it, and needs a larger corpus to be exact.
+        wraps: dict[str, int] = {}
+        for result in results:
+            total: dict[str, int] = {}
+            sizes = result.get("pools") or {}
+            for step in result["steps"]:
+                for cls, block in step.get("classes", {}).items():
+                    if (sizes.get(cls) or {}).get("items", 10) < 10:
+                        continue  # a pool of a few fixed requests (status) always repeats
+                    total[cls] = total.get(cls, 0) + (block.get("poolWraps") or 0)
+            for cls, count in total.items():
+                wraps[cls] = max(wraps.get(cls, 0), count)
+        item["poolWrapsMax"] = {cls: count for cls, count in wraps.items() if count}
+        item["requestsRepeated"] = bool(item["poolWrapsMax"])
         out["maxSustainableRps"][name] = item
     primary = next(
         (name for name in out["maxSustainableRps"] if name.startswith("mix:")), None
@@ -1226,7 +1266,10 @@ def api_status(url: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--label", required=True)
-    parser.add_argument("--src", required=True, help="services/api/src of source A")
+    parser.add_argument("--src", help="services/api/src of source A (on --image)")
+    parser.add_argument("--tree", help="repository checkout or perf_stack.py export of "
+                        "source A: its own image is built from its Dockerfile and lock")  # fmt: skip
+    parser.add_argument("--tree-b", help="the same for source B")
     parser.add_argument("--label-b")
     parser.add_argument("--src-b", help="source B, interleaved with A")
     parser.add_argument("--corpus", default="C:/ot/perf/harness/corpus/v1")
@@ -1309,8 +1352,12 @@ def main() -> int:
         args.reps, args.service_count, args.step_seconds = 1, 20, 10
         args.soak_seconds, args.overload_seconds, args.max_steps = 30, 20, 8
         args.mixes, args.ladder_classes = args.mixes.split(",")[0], "journeys,stop"
-    if bool(args.src_b) != bool(args.label_b):
-        raise SystemExit("--src-b and --label-b go together")
+    if bool(args.src) == bool(args.tree) or (args.src_b and args.tree_b):
+        raise SystemExit(
+            "give each source as --src (on --image) or as --tree, not both"
+        )
+    if bool(args.src_b or args.tree_b) != bool(args.label_b):
+        raise SystemExit("--src-b or --tree-b and --label-b go together")
     phases = [item for item in args.phases.split(",") if item]
     unknown = set(phases) - set(ALL_PHASES)
     if unknown:
@@ -1333,9 +1380,22 @@ def main() -> int:
     elif args.hubs:
         say(f"no {HUBS_POOL} in the corpus (corpus.py hubs): the hubs class is skipped")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    sides = [{"label": args.label, "src": args.src}]
-    if args.src_b:
-        sides.append({"label": args.label_b, "src": args.src_b})
+    sides = [{"label": args.label, "src": args.src, "tree": args.tree}]
+    if args.label_b:
+        sides.append({"label": args.label_b, "src": args.src_b, "tree": args.tree_b})
+    for side in sides:
+        # A source given as a tree runs in the image built from that tree's own Dockerfile
+        # and lock (dependencies and image environment included); one given as --src runs
+        # on --image with only its Python source replaced.
+        if side["tree"]:
+            side["image"] = perf_stack.build_tree_image(Path(side["tree"]))
+            side["src"] = str(Path(side["tree"]) / "services" / "api" / "src")
+            say(f"{side['label']}: image {side['image']['image']} (built now: "
+                f"{side['image']['built']}), env {side['image']['envOfInterest']}, "
+                f"packages {side['image'].get('packages')}")  # fmt: skip
+        else:
+            side["image"] = perf_stack.image_facts(args.image) | {"tree": None}
+    args.image = sides[0]["image"]["image"]
     for side in sides:
         side["path"] = out / f"{side['label']}-{stamp}.json"
         side["partial"] = out / f"{side['label']}-{stamp}.partial.json"
@@ -1348,7 +1408,7 @@ def main() -> int:
     else:
         cpus = perf_stack.parse_cpus(args.cpu)
         cfg = {
-            "stack": args.stack, "src": args.src, "cpuset": args.cpu,
+            "stack": args.stack, "src": sides[0]["src"], "cpuset": args.cpu,
             "gen_cpuset": args.gen_cpus or f"{max(cpus) + 1}-{max(cpus) + 2}",
             "cpu_quota": args.cpu_quota, "port_base": args.port_base,
             "generation_volume": "ot-perf-dev-generation", "base_image": args.image,
@@ -1381,6 +1441,9 @@ def main() -> int:
                            for key, value in vars(args).items()},
             "slo": None, "stackAtStart": state, "corpus": corpus_info(corpus, mixes),
             "generatorSelfTest": selftest, "interleavedWith": [s["label"] for s in sides],
+            # The image this source runs in: built from its own tree (``tree`` set) or the
+            # shared ``--image`` with only the source replaced (``tree`` null).
+            "image": side["image"],
             "session": stamp,
             "reps": [],
         }  # fmt: skip
@@ -1399,7 +1462,10 @@ def main() -> int:
             for side in sides if rep % 2 else sides[::-1]:
                 say(f"=== {side['label']} repetition {rep}/{args.reps}")
                 state = perf_stack.api_swap(
-                    args.stack, side["src"], verify=args.startup_sequence and rep == 1
+                    args.stack,
+                    side["src"],
+                    verify=args.startup_sequence and rep == 1,
+                    base_image=side["image"]["image"],
                 )
                 evidence = side["evidence"]
                 record = {
@@ -1423,6 +1489,7 @@ def main() -> int:
                     out / f"{side['label']}-{stamp}-apilog",
                 )
                 evidence["slo"] = runner.slo()
+                record["apiContainer"] = runner.api_container()
                 record["containersAtStart"] = runner.containers()
                 record["memoryAtStart"] = runner.memory()
 
