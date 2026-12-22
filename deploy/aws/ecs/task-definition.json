@@ -105,7 +105,7 @@
       "image": "{{ECR_REGISTRY}}/opentransit-motis@sha256:6055f51eec43eeed28524037ca0161b96efe9cd05728eaa9ac04c20c2826d330",
       "essential": true,
       "user": "10001",
-      "memory": 1280,
+      "memory": 704,
       "command": [
         "/motis",
         "server",
@@ -167,11 +167,12 @@
       "image": "{{ECR_REGISTRY}}/opentransit-photon@{{PHOTON_DIGEST}}",
       "essential": true,
       "user": "10001",
-      "memory": 768,
+      "memory": 512,
       "command": [
         "java",
-        "-Xms256m",
-        "-Xmx512m",
+        "-Xms160m",
+        "-Xmx160m",
+        "-XX:+UseSerialGC",
         "-jar",
         "/opt/photon/photon-1.3.0.jar",
         "-data-dir",
@@ -237,7 +238,7 @@
       "image": "{{ECR_REGISTRY}}/opentransit-api@{{API_DIGEST}}",
       "essential": false,
       "user": "10001",
-      "memory": 320,
+      "memory": 1152,
       "command": [
         "/app/.venv/bin/opentransit",
         "probe",

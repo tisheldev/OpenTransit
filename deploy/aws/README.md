@@ -60,7 +60,7 @@ Evidence: MOTIS engine-only load peak 941 MB (September; the preserved M4 servin
 512 MiB cap because SQLite page cache counts). **No full-stack, CPU or startup measurement
 exists.** Fargate allows 0.5 vCPU with 1-4 GiB and 1 vCPU with 2-8 GiB, in 1 GiB steps.
 
-**Local measurement, 1 October** ([evidence](../../services/api/results/h0-local-images-20261001-01.json); all containers pinned to one core,
+**Local measurement, 1 October, with the limits of that time** ([evidence](../../services/api/results/h0-local-images-20261001-01.json); all containers pinned to one core,
 cgroup v1 high-water including page cache, after demo, H3 sheet and 732 search requests): MOTIS
 819 MiB (64% of 1280; RSS 354), Photon 407 MiB (53% of 768; RSS 353), API 512 MiB (at its cap:
 reclaimable SQLite cache, `failcnt` 0; RSS 218), verifier 120 MiB (62% of 192), init 24 MiB. No OOM.
@@ -72,17 +72,30 @@ Hard container limits (MiB); the sum must stay at or below the task size:
 
 | Container | recommended 1 vCPU / 3 GiB | 1 vCPU / 4 GiB | no addresses 0.5 vCPU / 2 GiB |
 | --- | ---: | ---: | ---: |
-| motis | 1280 | 1536 | 1280 |
-| photon (`-Xms256m -Xmx512m`) | 768 | 1024 | - |
+| motis | 704 | 1536 | 1280 |
+| photon (heap 160 MiB fixed; 4 GiB variant `-Xms256m -Xmx512m`) | 512 | 1024 | - |
 | api | 512 | 768 | 512 |
 | init (transient, root) | 192 | 256 | 128 |
-| verifier (transient) | 320 | 256 | 128 |
+| verifier (transient) | 1152 | 256 | 128 |
 | **sum / task size** | **3072 / 3072** | **3840 / 4096** | **2048 / 2048** |
 | unallocated | 0 | 256 | 0 |
 
-The recommended task gives the verifier the 128 MiB that was unallocated: at 192 MiB its page
-cache thrashed on the cold 2.6 GB reference after init (local one-core emulation, 21 December:
-verifier 189 s at 192 MiB against 133 s at 320 MiB; one sample each, not Fargate).
+**Why the recommended split looks like this (local Docker, cgroup v1, one CPU, 22 December; not
+Fargate).** Startup waits for the verifier, and the verifier waits for page cache: it holds about
+85 MiB of its own memory, and the rest of its limit caches the cold 2.6 GB reference. Task start to
+`/readyz` 200 was 111 s (median of 7 runs, 107-137) with the previous limits (MOTIS 1280, Photon
+768, verifier 320) and 71 s (median of 4 runs, 66-78) with these; raising only the verifier's limit
+gave the same gain, so the engine reductions are what make it fit in 3 GiB. **This gain depends on
+how page cache is charged to containers, which is not yet confirmed on Fargate.**
+
+* MOTIS: at most 319 MiB of its own memory under overload plus at most 385 MiB of mapped files.
+  Latency was unchanged down to a 512 MiB limit and degraded from 384 MiB.
+* Photon: heap after collection is 38 MiB, so 160 MiB is ample (CPU per query 0.99 ± 0.01 of the
+  previous flags once warm). Clean at 448 MiB, thrashing at 384, dead at 352. **Photon does not start
+  when the container limit is at or below `-Xmx`**: change the two together.
+* Engine answers were identical to the previous configuration on 1,200 plan, 1,404 stop-time and
+  trip, 501 geocode and 1,496 Photon calls, two processes with two replays each.
+* The 4 GiB variant keeps its earlier limits and heap: the smaller heap was not measured there.
 
 ### Options against the 8 GiB aggregate ceiling
 
@@ -142,7 +155,7 @@ init (SUCCESS) -> photon (HEALTHY) ---------------------------^
   `engineOrigin` must equal the API's engine URL, which is why the report is produced in the task
   and not baked into the image. The probe corpus (`probe-queries.json`) is staged with the
   generation and its SHA-256 is recorded in the probe report.
-* Photon runs the measured command (`-Xms256m -Xmx512m`, listen `127.0.0.1:2322`); its OpenSearch
+* Photon runs the measured command (`-Xms160m -Xmx160m -XX:+UseSerialGC`, listen `127.0.0.1:2322`); its OpenSearch
   admin origin is `127.0.0.1:9201`, the origin the API verifies at startup. The API does not retry a
   failed provider binding, so Photon's `HEALTHY` gate precedes the API.
 * The API command adds `--timeout-graceful-shutdown 25`; `stopTimeout` is 60. `--no-access-log`
