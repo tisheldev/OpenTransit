@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 from datetime import timedelta
+from itertools import chain
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -73,21 +74,77 @@ def _nearby_pins(reference, lat: float, lon: float, radius: float, count: int) -
     return list(pins.values())
 
 
-def _json_response(payload: dict, meta) -> JSONResponse:
-    """``JSONResponse(jsonable_encoder(payload | {"meta": meta}))`` without re-walking plain data.
+# What the encoder returns unchanged, by exact type; a subclass may be an enum it converts.
+_UNCHANGED = frozenset({str, int, bool, float, type(None)})
+_UNCHANGED_OR_CONTAINER = _UNCHANGED | {dict, list}
+# Responses here nest five deep. The encoder runs out of stack many hundreds of levels down,
+# so nothing this shallow can make it raise.
+_PLAIN_DEPTH = 12
 
-    ``payload`` is built here from JSON-decoded engine values and reference rows, which the
-    encoder returns unchanged, so only ``meta`` needs it. The two things the encoder would
-    still do are kept: a value the JSON writer cannot serialize takes the encoder path, and
-    so does a body that could hold a key the encoder drops (its ``_sa`` rule).
+
+def _plain(value: object, depth: int = _PLAIN_DEPTH) -> bool:
+    """Whether ``jsonable_encoder(value)`` is an equal copy that nothing can stop.
+
+    True only for dicts and lists, at most ``depth`` deep, of exactly ``str``, ``int``,
+    ``bool``, ``float`` and ``None``, whose keys are exactly ``str`` and not ones the encoder
+    drops (it drops a key starting with ``_sa`` with everything under it). On such a value
+    the encoder converts, drops and raises nothing, so the JSON writer is handed the same
+    data either way and writes the same bytes or raises the same error. Anything else,
+    wherever it sits, is for the encoder: engine fields such as a headsign or a route's
+    short name are passed on as received and can hold any JSON.
     """
-    encoded = {**payload, "meta": jsonable_encoder(meta)}
-    try:
-        response = JSONResponse(encoded)
-    except TypeError:
-        return JSONResponse(jsonable_encoder(encoded))
-    if b'"_sa' in response.body:
-        return JSONResponse(jsonable_encoder(encoded))
+    kind = type(value)
+    if kind is dict:
+        if not depth or not set(map(type, value)) <= {str}:
+            return False
+        # A key that merely contains the marker goes to the encoder too; that is always right.
+        if "\x00_sa" in "\x00" + "\x00".join(value):
+            return False
+        items = value.values()
+    elif kind is list:
+        if not depth:
+            return False
+        items = value
+    else:
+        return kind in _UNCHANGED
+    kinds = set(map(type, items))
+    if kinds <= _UNCHANGED:
+        return True
+    if not kinds <= _UNCHANGED_OR_CONTAINER:
+        return False
+    if kinds == {list} and depth > 1:
+        # Lists of lists only, as a shape's coordinate pairs are: one pass over them all.
+        if set(map(type, chain.from_iterable(items))) <= _UNCHANGED:
+            return True
+    depth -= 1
+    for item in items:
+        if type(item) not in _UNCHANGED and not _plain(item, depth):
+            return False
+    return True
+
+
+def _plain_response(payload: dict, meta) -> JSONResponse | None:
+    """The response for a payload that is plain throughout; None when the encoder is needed.
+
+    The encoder walks every value to convert what JSON cannot hold; nearly all of a response
+    here is plain data it returns as an equal copy, at several times the cost of writing it.
+    Such a payload (see ``_plain``) is written as it is, with ``meta`` alone encoded.
+
+    For any other payload the caller builds the response exactly as before,
+    ``JSONResponse(jsonable_encoder({**payload, "meta": meta}))``, and in its own frame: the
+    encoder recurses once per level of nesting and fails where the stack ends, so it has to
+    start from the depth it always started from to fail on the same values.
+    """
+    if _plain(payload):
+        return JSONResponse({**payload, "meta": jsonable_encoder(meta)})
+    return None
+
+
+def _json_response(payload: dict, meta) -> JSONResponse:
+    """The same response from outside a route (one frame deeper than a route builds it)."""
+    response = _plain_response(payload, meta)
+    if response is None:
+        response = JSONResponse(jsonable_encoder({**payload, "meta": meta}))
     return response
 
 
@@ -127,7 +184,11 @@ def timetable_router(settings, clock, problem) -> APIRouter:
         if data is None:
             return problem(request, 404, "NOT_FOUND", "The dated trip occurrence is absent.")
         data = {key: value for key, value in data.items() if not key.startswith("_")}
-        return _json_response({"data": data}, metadata(request, snapshot, now))
+        payload, meta = {"data": data}, metadata(request, snapshot, now)
+        response = _plain_response(payload, meta)
+        if response is None:  # Built in this frame: see _plain_response.
+            response = JSONResponse(jsonable_encoder({**payload, "meta": meta}))
+        return response
 
     @router.get("/v1/stops/{stop_id}/departures", responses=DEPARTURES_DOC)
     async def stop_departures(
@@ -209,7 +270,11 @@ def timetable_router(settings, clock, problem) -> APIRouter:
         if data is None:
             return problem(request, 404, "NOT_FOUND", "The stop is absent from this generation.")
         payload = {"data": data["items"], "page": {"nextCursor": data["nextCursor"]}}
-        return _json_response(payload, metadata(request, snapshot, now))
+        meta = metadata(request, snapshot, now)
+        response = _plain_response(payload, meta)
+        if response is None:  # Built in this frame: see _plain_response.
+            response = JSONResponse(jsonable_encoder({**payload, "meta": meta}))
+        return response
 
     @router.get("/v1/departures/nearby", responses=NEARBY_DOC)
     async def nearby_departures(
@@ -338,6 +403,10 @@ def timetable_router(settings, clock, problem) -> APIRouter:
                 "until": end_utc.isoformat().replace("+00:00", "Z"),
             },
         }
-        return _json_response(payload, metadata(request, snapshot, now))
+        meta = metadata(request, snapshot, now)
+        response = _plain_response(payload, meta)
+        if response is None:  # Built in this frame: see _plain_response.
+            response = JSONResponse(jsonable_encoder({**payload, "meta": meta}))
+        return response
 
     return router

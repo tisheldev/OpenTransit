@@ -9,17 +9,21 @@ import asyncio
 import gc
 import json
 import random
+import re
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from conftest import NOW
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from test_motis_timetable import Ref, Snapshot, body_for, profile
 
+import opentransit.api.routes.timetable as routes
 import opentransit.motis_timetable as timetable
-from opentransit.api.routes.timetable import _json_response
+from opentransit.api.routes.timetable import _json_response, _plain
 from opentransit.api.schemas import Coverage, Metadata
 from opentransit.core.trip_calls import SourceCall, SourceProfile
 from opentransit.motis import geometry
@@ -1032,6 +1036,405 @@ def test_response_encoding_refuses_a_non_finite_number_as_before():
         JSONResponse(jsonable_encoder({"data": float("nan")}))
     with pytest.raises(ValueError):
         _json_response({"data": float("nan")}, {})
+
+
+def baseline_response(payload, meta):
+    """The baseline's response construction, kept literally: the oracle for what follows."""
+    return JSONResponse(jsonable_encoder({**payload, "meta": meta}))
+
+
+def built(build, payload, meta):
+    """What building a response gives: its status, bytes and headers, or the error raised."""
+    try:
+        response = build(payload, meta)
+    except RecursionError:
+        return ("raised", RecursionError)  # Its wording depends on where the stack ran out.
+    except Exception as exc:
+        return ("raised", type(exc), str(exc))
+    return (response.status_code, response.body, response.raw_headers)
+
+
+def nested(levels, leaf, key=None):
+    value = leaf
+    for _ in range(levels):
+        value = [value] if key is None else {key: value}
+    return value
+
+
+class Text(str):
+    pass
+
+
+class Whole(int):
+    pass
+
+
+class Real(float):
+    pass
+
+
+class Keyed(dict):
+    pass
+
+
+class Listed(list):
+    pass
+
+
+PAIRS = [[32.0 + index / 1000, 34.0 - index / 1000] for index in range(50)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {},
+        [],
+        {"a": "x", "b": 1, "c": True, "d": None, "e": 1e-05, "f": 10**30, "g": "\ud800"},
+        {"a": float("nan"), "b": float("inf")},  # The writer refuses these either way.
+        {"shape": PAIRS, "mixed": [[1, "a"], [None, 2.5]], "empty": [[], []]},
+        {"x_sa": 1, "": 2, "a_sa": {"_": [{"s": "_sa"}]}},
+        [[1, 2], "ab", [], [None]],
+        nested(12, 1),
+        nested(12, 1, "k"),
+        "text",
+        1,
+        None,
+    ],
+)
+def test_plain_data_is_what_the_encoder_returns_as_an_equal_copy(value):
+    assert _plain(value) is True
+    if value == value:  # Not the one holding a NaN, which is unequal to itself.
+        assert jsonable_encoder(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"_sa": 1},
+        {"_sa_instance_state": {"x": 1}},
+        {"a": [{"b": {"_sax": None}}]},
+        {"a\x00_sa": 1},  # Only contains the marker: sent to the encoder all the same.
+        {1: "integer key"},
+        {None: 1},
+        {("a", "b"): 1},
+        {Text("a"): 1},
+        {"a": Text("a")},
+        {"a": Whole(1)},
+        {"a": Real(1.5)},
+        {"a": Keyed()},
+        {"a": Listed()},
+        {"a": (1, 2)},
+        {"a": {1, 2}},
+        {"a": b"bytes"},
+        {"a": Decimal("1.5")},
+        {"a": datetime(2026, 11, 15, tzinfo=UTC)},
+        {"shape": [[32.0, 34.0], [32.1, (34.1,)]]},
+        {"shape": [[32.0, 34.0], [32.1, [34.1, {"_sa": 1}]]]},
+        [[1, 2], [3, Decimal("4")]],
+        nested(13, 1),
+        nested(13, 1, "k"),
+        nested(6000, 1),
+        Keyed(a=1),
+        Listed([1]),
+    ],
+)
+def test_anything_else_is_left_to_the_encoder(value):
+    assert _plain(value) is False
+    payload = {"data": value}
+    assert _plain(payload) is False
+    assert built(_json_response, payload, {}) == built(baseline_response, payload, {})
+
+
+def test_a_payload_that_holds_itself_is_left_to_the_encoder():
+    loop = {"a": []}
+    loop["a"].append(loop)
+    assert _plain(loop) is False
+
+
+ODD_TEXT = [
+    "",
+    "a",
+    "תחנה מרכזית",
+    "\u2028",
+    "\ud800",
+    "\udfff\ud800",
+    "_sa",
+    "_sa_instance_state",
+    "x_sa",
+    '"_sa',
+    "\x00_sa",
+    "😀",
+    "b'\\xff\\xfe'",
+    "\xff\xfe\x00",
+    "</script>",
+    "NaN",
+]
+ODD_NUMBERS = [
+    None,
+    True,
+    False,
+    0,
+    -1,
+    2**63,
+    10**30,
+    10**5000,
+    0.0,
+    -0.0,
+    1e-05,
+    3.2e-07,
+    1e22,
+    5e-324,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+]
+DEPTHS = [11, 12, 13, 40, 300, 900, 2500, 6000]
+
+
+def engine_json(rng, depth):
+    """Any value a JSON document can decode to, weighted towards what an encoder minds."""
+    roll = rng.random()
+    if depth and roll < 0.22:
+        keys = [rng.choice([*ODD_TEXT, "k1", "k2", "k3"]) for _ in range(rng.randrange(4))]
+        return {key: engine_json(rng, depth - 1) for key in keys}
+    if depth and roll < 0.40:
+        return [engine_json(rng, depth - 1) for _ in range(rng.randrange(4))]
+    if roll < 0.44:
+        key = rng.choice([None, None, "k", "_sa"])
+        return nested(rng.choice(DEPTHS), engine_json(rng, 0), key)
+    if roll < 0.72:
+        return rng.choice(ODD_TEXT)
+    return rng.choice(ODD_NUMBERS)
+
+
+def response_like(rng, odd):
+    """A trip, a departures page or a nearby answer with ``odd()`` where engine JSON lands."""
+    stop = {"id": "mot:stop:1", "name": "תחנה", "latitude": 32.07, "longitude": 34.79}
+    departure = {
+        "tripRef": "20261115_07:36_mot60day_1",
+        "routeShortName": odd(),
+        "headsign": odd(),
+        "callSequence": 5,
+        "pickupType": 0,
+        "platformCode": None,
+    }
+    kind = rng.randrange(3)
+    if kind == 0:
+        calls = [{"stop": dict(stop), "callSequence": index} for index in range(3)]
+        trip = {**departure, "calls": calls, "shape": [list(pair) for pair in PAIRS[:5]]}
+        return {"data": trip}
+    if kind == 1:
+        rows = [{**departure, "headsign": odd()} for _ in range(3)]
+        return {"data": rows, "page": {"nextCursor": None}}
+    pin = {
+        "stop": {**stop, "distanceMeters": 1e-05},
+        "departuresState": "available",
+        "unavailableReason": None,
+        "complete": True,
+        "departures": [{**departure, "headsign": odd()}],
+    }
+    query = {"near": {"latitude": 32.0755 + 1e-10, "longitude": 34.79}, "radiusMeters": 400.0}
+    return {"data": [pin], "query": query}
+
+
+@pytest.mark.parametrize("microsecond", [0, 123456])
+def test_any_engine_json_in_a_response_is_answered_as_the_baseline_answers_it(microsecond):
+    meta = Metadata(
+        requestId="0" * 32,
+        generationId="g",
+        generatedAt=datetime(2026, 11, 15, 8, 0, 0, microsecond, tzinfo=UTC),
+        dataBuiltAt=datetime(2026, 11, 14, 22, tzinfo=UTC),
+        mode="fixture",
+        coverage=Coverage(
+            start=datetime(2026, 11, 14, tzinfo=UTC), until=datetime(2026, 12, 14, tzinfo=UTC)
+        ),
+        freshness="current",
+        warnings=[],
+    )
+    rng = random.Random(20261222 + microsecond)
+    seen = {"plain": 0, "encoder": 0, "raised": 0, "answered": 0}
+    for _ in range(1500):
+        usual = rng.random() < 0.3  # Mostly-plain answers with one odd field, and plain ones.
+
+        def odd(usual=usual):
+            if usual and rng.random() < 0.8:
+                return rng.choice(["7", "to a", None, 12])
+            return engine_json(rng, 3)
+
+        payload = response_like(rng, odd)
+        expected = built(baseline_response, payload, meta)
+        assert built(_json_response, payload, meta) == expected
+        seen["plain" if _plain(payload) else "encoder"] += 1
+        seen["raised" if expected[0] == "raised" else "answered"] += 1
+    assert min(seen.values()) > 100, seen
+
+
+# --- The same through the routes ----------------------------------------------------------
+
+ODD_FIELDS = {
+    "dropped NaN": '{"_sa":NaN,"k":1}',
+    "dropped lone surrogate": '{"_sa":"\\ud800","k":1}',
+    "dropped plain": '{"_sa":1,"k":1}',
+    "NaN": "NaN",
+    "lone surrogate": '"\\ud800"',
+    "numbers": "[1e-05,-0.0,1E400,1000000000000000000000000000000,3.2e-07]",
+    "object": '{"a":[1,{"b":null}],"x_sa":true}',
+    "5000 lists deep": "[" * 5000 + "]" * 5000,
+    "900 lists deep": "[" * 900 + "]" * 900,
+    "13 lists deep": "[" * 13 + "]" * 13,
+}
+
+
+class RouteRef(Ref):
+    def stops_near(self, *_arguments):
+        row = {
+            "stop_id": "mot:stop:board",
+            "source_id": "board",
+            "code": "1",
+            "name": "Board",
+            "description": None,
+            "latitude": 32.0,
+            "longitude": 35.0,
+            "location_type": 0,
+            "parent_station": None,
+            "wheelchair_boarding": None,
+            "platform_code": None,
+            "distance_m": 1e-05,
+        }
+        return {"items": [row], "next_cursor": None}
+
+    def stop(self, _stop_id):
+        return None
+
+
+def odd_engine(where, text):
+    """The usual engine answers with ``text`` as the headsign and the route's short name."""
+
+    async def engine(request):
+        if request.url.path.endswith("/stoptimes"):
+            body, mine = {"stopTimes": [stop_time(name) for name in "ab"]}, "stoptimes"
+        else:
+            engine_id = request.url.params["tripId"]
+            name = next(key for key, value in TRIPS.items() if value == engine_id)
+            body, mine = body_for(SOURCES[name], engine_id, SERVICE_DATE), "trip"
+        content = json.dumps(body)
+        if where == mine:
+            content, count = re.subn(
+                r'"(headsign|routeShortName)": "[^"]*"',
+                lambda match: f'"{match.group(1)}": {text}',
+                content,
+            )
+            assert count
+        return httpx.Response(
+            200, content=content.encode(), headers={"content-type": "application/json"}
+        )
+
+    return engine
+
+
+ROUTE_REQUESTS = {
+    "trip": (f"/v1/trips/{TRIPS['a']}", {}),
+    "departures": ("/v1/stops/mot:stop:board/departures", {"from": "2026-10-01T08:00:00+03:00"}),
+    "nearby": ("/v1/departures/nearby", {"near": "32.0,35.0", "from": "2026-10-01T08:00:00+03:00"}),
+}
+
+
+def route_outcomes(client_factory, engine, now, only=None):
+    outcomes = {}
+    with client_factory(engine, now=now) as client:
+        current = client.app.state.snapshot
+        client.app.state.snapshot_manager = None
+        client.app.state.snapshot = SimpleNamespace(
+            generation=current.generation,
+            motis=current.motis,
+            reference=RouteRef(SOURCES),
+            routing_verified=True,
+        )
+        for name, (path, params) in ROUTE_REQUESTS.items():
+            if only not in {None, name}:
+                continue
+            for cache in (timetable._board_cache, timetable._detail_cache):
+                cache.clear()
+            try:
+                response = client.get(path, params=params)
+            except RecursionError:
+                outcomes[name] = ("raised", RecursionError)
+            except Exception as exc:
+                outcomes[name] = ("raised", type(exc), str(exc))
+            else:
+                body = re.sub(r'("requestId":")[0-9a-f]{32}', r"\1", response.text)
+                outcomes[name] = (response.status_code, body, response.headers["content-type"])
+    return outcomes
+
+
+def encoder_only(_payload, _meta):
+    """In place of ``_plain_response``: every route then builds its response as the baseline
+    did, ``JSONResponse(jsonable_encoder(...))`` in the route's own frame."""
+    return None
+
+
+def stated(field, where, route):
+    """The baseline's outcome for an odd engine field, spelled out per route."""
+    if where == "stoptimes" and route == "trip":
+        return 200  # A trip's own page takes nothing from a stop's times.
+    if where == "stoptimes" and route == "nearby" and field not in {"NaN", "lone surrogate"}:
+        return 503  # Nearby keys its rows by headsign: one that cannot be a key is refused.
+    return {
+        "NaN": ValueError,  # The JSON writer refuses it.
+        "numbers": ValueError,  # 1E400 decodes to infinity.
+        "lone surrogate": UnicodeEncodeError,
+        "5000 lists deep": RecursionError,  # The encoder cannot walk it.
+    }.get(field, 200)
+
+
+@pytest.mark.parametrize("where", ["stoptimes", "trip"])
+@pytest.mark.parametrize("field", ODD_FIELDS)
+@pytest.mark.parametrize(
+    "now", [NOW, NOW.replace(microsecond=123456)], ids=["whole second", "microseconds"]
+)
+def test_routes_answer_odd_engine_fields_as_the_baseline_does(
+    client_factory, monkeypatch, where, field, now
+):
+    engine = odd_engine(where, ODD_FIELDS[field])
+    actual = route_outcomes(client_factory, engine, now)
+    monkeypatch.setattr(routes, "_plain_response", encoder_only)
+    expected = route_outcomes(client_factory, engine, now)
+    assert actual == expected
+    key = "routeShortName" if where == "trip" else "headsign"
+    for route, outcome in expected.items():
+        want = stated(field, where, route)
+        if want in {200, 503}:
+            assert outcome[0] == want
+        else:
+            assert outcome[:2] == ("raised", want)
+        if want == 200 and field.startswith("dropped") and (where, route) != ("stoptimes", "trip"):
+            # What the encoder drops is gone, with whatever was under it; the rest is served.
+            assert f'"{key}":{{"k":1}}' in outcome[1]
+
+
+def test_routes_fail_on_deep_engine_fields_at_the_depth_the_baseline_fails(
+    client_factory, monkeypatch
+):
+    def outcome(levels, route):
+        engine = odd_engine("trip", "[" * levels + "]" * levels)
+        return route_outcomes(client_factory, engine, NOW, only=route)[route]
+
+    for route in ROUTE_REQUESTS:
+        with monkeypatch.context() as patch:
+            patch.setattr(routes, "_plain_response", encoder_only)
+            low, high = 13, 5000  # Served at 13 levels, refused at 5,000.
+            assert outcome(low, route)[0] == 200
+            assert outcome(high, route) == ("raised", RecursionError)
+            while high - low > 1:
+                middle = (low + high) // 2
+                if outcome(middle, route)[0] == 200:
+                    low = middle
+                else:
+                    high = middle
+            around = range(low - 2, high + 3)
+            expected = {levels: outcome(levels, route) for levels in around}
+        assert [expected[levels][0] for levels in around] == [200] * 3 + ["raised"] * 3
+        assert {levels: outcome(levels, route) for levels in around} == expected
 
 
 # --- Engine requests ----------------------------------------------------------------------
