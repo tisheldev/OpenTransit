@@ -336,8 +336,10 @@ def _local_clock(text: str) -> datetime:
 
 
 def timing(value: dict) -> Timing:
-    start_text, end_text = value["scheduledStartTime"], value["scheduledEndTime"]
-    if type(start_text) is str and type(end_text) is str:
+    start_text = value["scheduledStartTime"]
+    # The cached path only for two strings, and reading no more than the steps below have
+    # read by then: a failure must be the one they raise, in their order (start, then end).
+    if type(start_text) is str and type(end_text := value.get("scheduledEndTime")) is str:
         try:
             local_start, local_end = _local_clock(start_text), _local_clock(end_text)
             checked_duration_seconds(local_start, local_end)
@@ -346,7 +348,7 @@ def timing(value: dict) -> Timing:
         else:
             return Timing(scheduledDeparture=local_start, scheduledArrival=local_end)
     start = instant(start_text)
-    end = instant(end_text)
+    end = instant(value["scheduledEndTime"])
     try:
         checked_duration_seconds(start, end)
     except ValueError as exc:

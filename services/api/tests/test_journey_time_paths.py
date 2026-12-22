@@ -1,15 +1,21 @@
 """The cached clock, stop and fingerprint paths give what the plain steps give."""
 
+import copy
 from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from opentransit.api.app import create_app
 from opentransit.api.schemas import Stopover, Timing
+from opentransit.config import Settings
 from opentransit.core.generation import instant
 from opentransit.core.time import checked_duration_seconds, to_local_display
 from opentransit.motis import _instant_text, _local_clock, location, stopovers, timing
 
+MISSING = object()  # The key is absent.
 CLOCKS = [
     "2026-11-16T07:15:00Z",
     "2026-11-16T07:15:00+00:00",
@@ -29,12 +35,22 @@ CLOCKS = [
     "2026-13-16T07:15:00Z",
     "not a time",
     "",
+    MISSING,
     None,
     7,
     1.5,
     True,
+    False,
+    [],
     ["2026-11-16T07:15:00Z"],
+    {},
+    {"scheduledEndTime": "2026-11-16T07:15:00Z"},
 ]
+
+
+def leg_times(start, end) -> dict:
+    given = {"scheduledStartTime": start, "scheduledEndTime": end}
+    return {key: value for key, value in given.items() if value is not MISSING}
 
 
 def outcome(call, *args):
@@ -45,6 +61,7 @@ def outcome(call, *args):
 
 
 def plain_timing(value: dict) -> Timing:
+    """timing() as it was before the clock cache, kept literally: the oracle."""
     start = instant(value["scheduledStartTime"])
     end = instant(value["scheduledEndTime"])
     try:
@@ -61,14 +78,36 @@ def test_timing_equals_the_plain_steps_for_every_pair():
     for _ in range(2):  # Uncached, then from the cache.
         for start in CLOCKS:
             for end in CLOCKS:
-                value = {"scheduledStartTime": start, "scheduledEndTime": end}
+                value = leg_times(start, end)
                 expected = outcome(plain_timing, value)
                 assert outcome(timing, value) == expected, (start, end)
                 accepted += expected[0] == "ok"
     assert accepted > 60
-    for missing in ("scheduledStartTime", "scheduledEndTime"):
-        value = {"scheduledStartTime": CLOCKS[0], "scheduledEndTime": CLOCKS[0]}
-        del value[missing]
+
+
+NOT_TEXT = [None, 7, 1.5, True, False, [], {}]
+GOOD, BAD = "2026-11-16T07:15:00Z", "not a time"
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "error"),
+    [
+        # The start is read and parsed before the end is read at all.
+        *[(MISSING, end, KeyError) for end in (MISSING, GOOD, BAD, *NOT_TEXT)],
+        *[(start, end, AttributeError) for start in NOT_TEXT for end in (MISSING, GOOD, None)],
+        *[(BAD, end, ValueError) for end in (MISSING, GOOD, BAD, *NOT_TEXT)],
+        (GOOD, MISSING, KeyError),
+        *[(GOOD, end, AttributeError) for end in NOT_TEXT],
+        (GOOD, BAD, ValueError),
+        ("2026-11-16T07:15:01Z", GOOD, ValueError),  # Reversed.
+    ],
+)
+def test_timing_fails_on_the_first_unreadable_time_in_start_then_end_order(start, end, error):
+    value = leg_times(start, end)
+    for _ in range(2):
+        with pytest.raises(error) as raised:
+            timing(value)
+        assert type(raised.value) is error or error is ValueError
         assert outcome(timing, value) == outcome(plain_timing, value)
 
 
@@ -201,3 +240,41 @@ def test_stopovers_equal_the_validated_location_path_field_by_field():
     assert len(stopovers([skipped, STOP])) == 1
     for value in (None, {}, "x", 5):
         assert stopovers(value) is None
+
+
+@pytest.mark.parametrize("start", NOT_TEXT, ids=repr)
+@pytest.mark.parametrize("others_valid", [False, True], ids=["only-itinerary", "first-of-many"])
+def test_non_text_start_time_without_an_end_time_is_not_an_engine_fault(
+    manifest, query, engine_route, start, others_valid
+):
+    # The start time's own failure (AttributeError, handled nowhere) comes before the
+    # missing end time's KeyError, which plan() would turn into an omitted alternative.
+    broken = copy.deepcopy(engine_route["itineraries"][0])
+    broken["legs"][0]["scheduledStartTime"] = start
+    del broken["legs"][0]["scheduledEndTime"]
+    engine_route["itineraries"] = [broken, *(engine_route["itineraries"] if others_valid else [])]
+    app = create_app(
+        Settings(manifest, engine_timeout_seconds=1.2, journey_deadline_seconds=1.5),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=engine_route)),
+        clock=lambda: datetime(2026, 9, 30, 9, tzinfo=UTC),
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/journeys", json=query)
+        assert response.status_code == 500
+        assert response.text == "Internal Server Error"
+        assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        assert "x-request-id" not in response.headers
+        # With the end time present but the start still unreadable: the same.
+        broken["legs"][0]["scheduledEndTime"] = "2026-09-30T05:30:00Z"
+        assert client.post("/v1/journeys", json=query).status_code == 500
+        # A missing start time is the engine's fault whatever the end time is.
+        del broken["legs"][0]["scheduledStartTime"]
+        del broken["legs"][0]["scheduledEndTime"]
+        response = client.post("/v1/journeys", json=query)
+    if others_valid:
+        assert response.status_code == 200
+        assert response.json()["meta"]["warnings"] == ["INVALID_ENGINE_ALTERNATIVE_OMITTED"]
+        assert len(response.json()["data"]["journeys"]) == 1
+    else:
+        assert response.status_code == 503
+        assert response.json()["code"] == "ENGINE_INVALID_RESPONSE"
