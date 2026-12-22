@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 import statistics
+import sys
 import threading
 import unicodedata
 import weakref
@@ -18,7 +19,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentransit.reference import STOP_PREFIX, ReferenceStore
-from opentransit.search_cache import STOP_RESULT_CACHE_ENTRIES, ResultCache
+from opentransit.search_cache import (
+    STOP_RESULT_CACHE_BYTES,
+    STOP_RESULT_CACHE_ENTRIES,
+    ResultCache,
+)
 
 SUPPORTED_TYPES = frozenset({"stop", "station"})
 KNOWN_TYPES = SUPPORTED_TYPES | {"poi", "address"}
@@ -326,10 +331,20 @@ _LABEL_SEPARATOR = "\n"
 _SUPERSET_MEMO_ENTRIES = 64
 # Trigram-index row lists kept per token: a typeahead repeats every earlier word on each
 # keystroke, and the strict, folded and partial passes probe the same tokens. Bounded by
-# the row IDs held (4 bytes each), not by entries, since one common token lists every stop.
-_TOKEN_MEMO_ROWS = 1_000_000
+# the memory held, not by entries: one common token lists every stop (4 bytes a row), and
+# a token that matches nothing still costs its text and an empty list, so counting rows
+# alone would let distinct no-match tokens accumulate without limit. 6 MiB holds a million
+# row IDs (the previous bound) and about ten thousand entries' own overhead.
+_TOKEN_MEMO_BYTES = 6 * 1024 * 1024
+# Charged per entry besides its rows and token text: the array object and the LRU slot.
+_TOKEN_MEMO_ENTRY_BYTES = 176
 _FAR_PENALTY = 2
 _NO_ROWS = array("I")
+
+
+def _token_memo_cost(token: str, rows: array) -> int:
+    """Bytes one token-memo entry is charged: its row IDs, its text and a fixed overhead."""
+    return len(rows) * rows.itemsize + sys.getsizeof(token) + _TOKEN_MEMO_ENTRY_BYTES
 
 
 def _is_short_query(query: str) -> bool:
@@ -612,7 +627,7 @@ class _SearchIndex:
         self.lock = threading.Lock()
         # Guarded by ``lock``, like the connection whose answers it keeps.
         self._token_memo: OrderedDict[str, array] = OrderedDict()
-        self._token_memo_rows = 0
+        self._token_memo_bytes = 0
         self.connection.execute(
             "CREATE VIRTUAL TABLE labels USING fts5(candidate_index UNINDEXED, "
             "label, tokenize='trigram')"
@@ -646,7 +661,7 @@ class _SearchIndex:
         self.spaced_code_rows = [index for index, code in enumerate(self.codes) if " " in code]
         self._index_row_statics()
         # Complete results of this generation only; released with the index.
-        self.results = ResultCache(STOP_RESULT_CACHE_ENTRIES)
+        self.results = ResultCache(STOP_RESULT_CACHE_ENTRIES, STOP_RESULT_CACHE_BYTES)
 
     def _index_row_statics(self) -> None:
         """Per-row facts the bounded short-query ranking reads instead of row dicts."""
@@ -749,9 +764,9 @@ class _SearchIndex:
         )
         rows = array("I", sorted({int(row[0]) for row in found}))
         memo[token] = rows
-        self._token_memo_rows += len(rows)
-        while self._token_memo_rows > _TOKEN_MEMO_ROWS and len(memo) > 1:
-            self._token_memo_rows -= len(memo.popitem(last=False)[1])
+        self._token_memo_bytes += _token_memo_cost(token, rows)
+        while self._token_memo_bytes > _TOKEN_MEMO_BYTES and len(memo) > 1:
+            self._token_memo_bytes -= _token_memo_cost(*memo.popitem(last=False))
         return rows
 
     def matching_rows(self, query: str) -> list[int]:

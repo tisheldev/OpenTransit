@@ -92,7 +92,11 @@ CONNECTION_POOL_IDLE = 4
 CONNECTION_MMAP_BYTES = 256 * 1024 * 1024
 CONNECTION_CACHE_KIB = 16 * 1024
 # Stop details kept per generation for in-process callers (departures look up stations).
+# An ordinary stop's detail is about 4 KB and a national hub's up to 440 KB (every route it
+# serves), so the entries are also bounded by what they hold: 256 ordinary stops are about
+# 1 MB, 256 hubs would be 15 MB or more.
 DETAIL_CACHE_ENTRIES = 256
+DETAIL_CACHE_BYTES = 4 * 1024 * 1024
 # Rendered reference responses per generation (API-PERF ref): bounded by their UTF-8 size,
 # about a third of what the same results cost as Python objects. The largest page (a
 # national hub's lines with every pattern) is about 0.7 MB; bigger ones are not kept.
@@ -1313,7 +1317,7 @@ class ReferenceStore:
         self._stations: list[tuple[dict[str, Any], frozenset[str]]] | None = None
         self._station_lock = threading.Lock()
         self._siblings: dict[tuple[str, str], tuple[str, ...]] | None = None
-        self._details = {"stop": ResultCache(DETAIL_CACHE_ENTRIES)}
+        self._details = {"stop": ResultCache(DETAIL_CACHE_ENTRIES, DETAIL_CACHE_BYTES)}
         # Filled by the HTTP layer (api.routes.reference); dies with this store.
         self.response_cache = ResponseCache()
         # Verification uses its own connection, closed before the store is returned, so
