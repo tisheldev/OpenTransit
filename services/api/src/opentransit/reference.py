@@ -1481,6 +1481,9 @@ class ReferenceStore:
         # stop() matches either column; a stop ID wins over another stop's source ID.
         return {**by_source_id, **by_stop_id}, StopPoints(points)
 
+    # Until a serving store loads them, no stop counts as busy.
+    _busy_stops: frozenset[str] = frozenset()
+
     @staticmethod
     def _load_busy_stops(
         connection: sqlite3.Connection, refs: dict[str, _StopRef]
@@ -1492,13 +1495,18 @@ class ReferenceStore:
         scan of the covering stop index (about 30 ms nationally); the IDs are the lookup's
         own strings.
         """
-        counts = {
-            stop_id: count
-            for stop_id, count in connection.execute(
-                "SELECT stop_id, count(*) FROM route_stops INDEXED BY route_stops_stop_idx "
-                "GROUP BY stop_id"
-            )
-        }
+        try:
+            counts = {
+                stop_id: count
+                for stop_id, count in connection.execute(
+                    "SELECT stop_id, count(*) FROM route_stops "
+                    "INDEXED BY route_stops_stop_idx GROUP BY stop_id"
+                )
+            }
+        except sqlite3.Error:
+            # Only advice for scheduling: a file this cannot be read from still opens, no
+            # page counts as large, and each read fails or succeeds as it did before.
+            return frozenset()
         return frozenset(
             ref.stop_id
             for stop_id, ref in refs.items()

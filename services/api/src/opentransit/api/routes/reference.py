@@ -174,10 +174,19 @@ def _render_stop_lines(items) -> bytes:
 
 
 def _large_lines_page(reference, stop_id: str, limit: int) -> bool:
-    """Whether the store expects a large lines page; a stand-in store without the answer
-    is read as before."""
+    """Whether the store expects a large lines page.
+
+    Only advice for scheduling, asked on the event loop before the read: a stand-in store
+    without the answer, or one that cannot give it, is read as before, so the read itself
+    decides the response.
+    """
     is_large = getattr(reference, "lines_page_is_large", None)
-    return is_large is not None and is_large(stop_id, limit)
+    if is_large is None:
+        return False
+    try:
+        return bool(is_large(stop_id, limit))
+    except Exception:
+        return False
 
 
 class _RenderedJSON(JSONResponse):
@@ -209,6 +218,7 @@ def reference_router(clock, problem) -> APIRouter:
         return _render(_public(data)), b""
 
     turns: list = [None, None]
+    rendering: set[asyncio.Future] = set()  # Keeps running renders referenced.
 
     def large_render_turns() -> asyncio.Semaphore:
         """This event loop's semaphore (a semaphore belongs to the loop it first waits on)."""
@@ -255,14 +265,41 @@ def reference_router(clock, problem) -> APIRouter:
                 cache.put(key, fragments)
             return fragments
 
+        async def produce_in_turn():
+            """``produce`` in one of the turns, which is held until its thread has ended.
+
+            Cancelling a task does not stop the thread it waits for. The render therefore
+            runs in a task of its own that gives the turn back when it is done, and a
+            cancelled request only stops waiting for it.
+            """
+            turns = large_render_turns()
+            await turns.acquire()
+            try:
+                # Another request may have rendered this page during the wait.
+                fragments = cache.get(key) if cache is not None else None
+                if fragments is None:
+                    render = asyncio.ensure_future(produce())
+            except BaseException:
+                turns.release()
+                raise
+            if fragments is not None:
+                turns.release()
+                return fragments
+
+            def ended(render):
+                rendering.discard(render)
+                turns.release()
+                if not render.cancelled():
+                    render.exception()  # Retrieved here when the request stopped waiting.
+
+            rendering.add(render)
+            render.add_done_callback(ended)
+            return await asyncio.shield(render)
+
         fragments = cache.get(key) if cache is not None else None
         if fragments is None:
             if large is not None and large(reference):
-                async with large_render_turns():
-                    # Another request may have rendered this page during the wait.
-                    fragments = cache.get(key) if cache is not None else None
-                    if fragments is None:
-                        fragments = await produce()
+                fragments = await produce_in_turn()
             else:
                 fragments = await produce()
             if fragments == "invalid":

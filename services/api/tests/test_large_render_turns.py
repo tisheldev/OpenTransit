@@ -1,7 +1,11 @@
 """Large lines pages are rendered a few at a time; nothing else waits for them."""
 
+import asyncio
+import contextlib
 import dataclasses
+import os
 import sqlite3
+import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -177,3 +181,165 @@ def test_a_failed_large_read_gives_its_turn_back(client, monkeypatch):
         refused = client.get(f"/v1/stops/{LARGE}/lines", params={"cursor": "not-a-cursor"})
         assert refused.status_code == 422
     assert client.get(f"/v1/stops/{LARGE}/lines").status_code == 200
+
+
+def test_a_cancelled_request_keeps_its_turn_until_its_render_ends(client, monkeypatch):
+    monkeypatch.setattr(routes, "LARGE_RENDER_CONCURRENCY", 1)
+    gate = Gate(capture_snapshot(client.app.state).reference, monkeypatch)
+
+    async def request(limit):
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": f"/v1/stops/{LARGE}/lines",
+            "raw_path": f"/v1/stops/{LARGE}/lines".encode(),
+            "query_string": f"limit={limit}".encode(),
+            "root_path": "",
+            "headers": [(b"host", b"testserver")],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+        }
+        sent = []
+        received = []
+
+        async def receive():
+            if received:
+                await asyncio.Event().wait()  # The client stays connected.
+            received.append(True)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await client.app(scope, receive, send)
+        return sent[0]["status"]
+
+    async def scenario():
+        first = asyncio.create_task(request(1))
+        while gate.running < 1:
+            await asyncio.sleep(0.005)
+        first.cancel()
+        second = asyncio.create_task(request(2))
+        await asyncio.sleep(0.2)
+        # The cancelled request's thread still renders, and still holds the only turn.
+        held = (gate.running, gate.reads, first.done(), second.done())
+        gate.open.set()
+        status = await second
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        # The abandoned render finished and was kept: the same page is not read again.
+        return held, status, first.cancelled(), await request(1)
+
+    held, status, cancelled, again = client.portal.call(scenario)
+    assert held == (1, 1, True, False)
+    assert (status, cancelled, again) == (200, True, 200)
+    assert gate.most == 1 and gate.reads == 2
+
+
+def _drop_stop_index(build):
+    def build_without_index(feed, database, *args, **kwargs):
+        result = build(feed, database, *args, **kwargs)
+        mode = os.stat(database).st_mode
+        os.chmod(database, mode | stat.S_IWRITE)  # A finished reference is read-only.
+        connection = sqlite3.connect(database)
+        connection.execute("DROP INDEX route_stops_stop_idx")
+        connection.commit()
+        connection.close()
+        os.chmod(database, mode)
+        return result
+
+    return build_without_index
+
+
+def test_a_reference_without_the_stop_index_opens_and_fails_only_that_read(
+    manifest, engine_route, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(reference, "BUSY_STOP_ROUTES", 1)
+    monkeypatch.setattr(
+        test_reference_api, "build_reference", _drop_stop_index(test_reference_api.build_reference)
+    )
+    with reference_client(
+        manifest, engine_route, feed_builder=lines_feed, localities=tel_aviv(tmp_path)
+    ) as client:
+        store = capture_snapshot(client.app.state).reference
+        assert store._busy_stops == frozenset()
+        assert not store.lines_page_is_large(LARGE, 50)
+        with pytest.raises(sqlite3.Error):
+            store.stop_lines(LARGE)
+        # As before the predictor existed: the store serves, and only this read fails.
+        assert client.get(f"/v1/stops/{LARGE}").status_code == 200
+        failed = client.get(f"/v1/stops/{LARGE}/lines")
+        assert (failed.status_code, failed.json()["code"]) == (503, "DATA_UNAVAILABLE")
+        assert client.get("/v1/stops/mot:stop:missing/lines").status_code == 404
+
+
+def test_the_predictor_never_raises():
+    bare = ReferenceStore.__new__(ReferenceStore)  # Not a serving store: nothing loaded.
+    assert bare.lines_page_is_large(LARGE, 50) is False
+    for stop_id in ("", "mot:stop:", "mot:stop:" * 30, "mot:stop:\U0001f68c", "mot:stop:\ud800"):
+        assert bare.lines_page_is_large(stop_id, 50) is False
+
+    class Broken:
+        def lines_page_is_large(self, stop_id, limit):
+            raise RuntimeError("cannot tell")
+
+    assert routes._large_lines_page(Broken(), LARGE, 50) is False
+
+
+def _without_request_ids(value):
+    if isinstance(value, dict):
+        return {
+            key: _without_request_ids(item) for key, item in value.items() if key != "requestId"
+        }
+    if isinstance(value, list):
+        return [_without_request_ids(item) for item in value]
+    return value
+
+
+ODD_STOPS = [
+    LARGE,
+    SMALL,
+    "mot:stop:",
+    "mot:stop:missing",
+    "mot:stop:mot:stop:lr_st",
+    "mot:stop:" + "x" * 241,
+    "mot:stop:" + "x" * 242,
+    "mot:stop:\U0001f68c\U0001f68b",
+    "mot:stop:lr_st ",
+    "mot:stop:LR_ST",
+    "mot:stop:%",
+    "mot:stop:%00",
+    "mot:stop:\ufffd",
+    "lr_st",
+    "mot:route:r1",
+    "x" * 300,
+]
+
+
+def test_every_odd_stop_is_answered_as_without_the_predictor(client, monkeypatch):
+    monkeypatch.setattr(reference, "BUSY_STOP_ROUTES", 1)
+    store = capture_snapshot(client.app.state).reference
+    with store._connect() as connection:
+        busy = ReferenceStore._load_busy_stops(connection, store._stop_refs)
+    monkeypatch.setattr(store, "_busy_stops", busy)
+    assert store.lines_page_is_large(LARGE, 50)
+    queries = [None, {"limit": 1}, {"limit": 50, "patterns": "all"}, {"cursor": "bad"}]
+
+    def answers():
+        store.response_cache.clear()
+        found = []
+        for stop_id in ODD_STOPS:
+            for query in queries:
+                response = client.get(f"/v1/stops/{stop_id}/lines", params=query)
+                found.append(
+                    (stop_id, query, response.status_code, _without_request_ids(response.json()))
+                )
+        return found
+
+    scheduled = answers()
+    monkeypatch.setattr(routes, "_large_lines_page", lambda *_: False)
+    assert scheduled == answers()
+    assert {status for _, _, status, _ in scheduled} == {200, 404, 422}
