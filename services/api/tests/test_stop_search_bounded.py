@@ -116,16 +116,20 @@ def test_multi_token_candidates_are_narrowed_but_never_lose_a_match(pair):
     assert index._candidate_rows("ab", everything, index.short_literal, folded=False) == everything
 
 
-def test_token_memo_is_bounded_by_row_ids_and_returns_identical_rows(monkeypatch):
+def test_token_memo_is_bounded_by_bytes_and_returns_identical_rows(monkeypatch):
     rows = _random_rows()
     index = _SearchIndex(rows)
     reference = _exhaustive_twin(rows)
-    monkeypatch.setattr(stop_search_module, "_TOKEN_MEMO_ROWS", 25)
+    monkeypatch.setattr(stop_search_module, "_TOKEN_MEMO_BYTES", 1200)
     tokens = sorted({w[:3] for labels in index.labels for label in labels for w in label.split()})
     tokens = [token for token in tokens if len(token) == 3][:40]
     for _round in range(2):
         for token in tokens:
             assert index.matching_rows(token) == reference.matching_rows(token)
-            assert index._token_memo_rows == sum(len(v) for v in index._token_memo.values())
+            assert index._token_memo_bytes == sum(
+                stop_search_module._token_memo_cost(key, value)
+                for key, value in index._token_memo.items()
+            )
             # One oversized entry may stay; otherwise the bound holds.
-            assert index._token_memo_rows <= 25 or len(index._token_memo) == 1
+            assert index._token_memo_bytes <= 1200 or len(index._token_memo) == 1
+    assert 1 <= len(index._token_memo) < len(tokens)

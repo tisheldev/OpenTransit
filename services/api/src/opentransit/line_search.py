@@ -35,8 +35,10 @@ DEFAULT_LINES_PAGE = 20
 MAX_LINES_PAGE = 50
 MAX_QUERY_LENGTH = 50
 NEAREST_STOP_RADIUS_M = 2000
-# Directions and area per line, kept per store (both are fixed for a generation).
+# Directions and area per line, kept per store (both are fixed for a generation): about
+# 1.4 KB a line on the national feed (at most 41 KB), so 1,024 lines are about 1.4 MB.
 DETAIL_CACHE_ENTRIES = 1024
+DETAIL_CACHE_BYTES = 2 * 1024 * 1024
 _LEADING_NUMBER = re.compile(r"(\d+)(.*)", re.DOTALL)
 
 
@@ -78,7 +80,7 @@ class LineIndex:
         # A proxy: the registry below is keyed weakly by the store, so its value must not
         # keep the store alive.
         self._store = weakref.proxy(store)
-        self._details = ResultCache(DETAIL_CACHE_ENTRIES)
+        self._details = ResultCache(DETAIL_CACHE_ENTRIES, DETAIL_CACHE_BYTES)
         groups: dict[str, list[Any]] = {}
         for row in store.read_rows(
             "SELECT r.route_id, r.source_id, r.agency_id, r.short_name, r.description, "

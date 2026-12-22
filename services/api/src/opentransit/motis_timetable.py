@@ -32,21 +32,57 @@ from opentransit.core.trip_calls import (
 )
 from opentransit.motis import MODE_MAP, geometry
 from opentransit.reference import SourceProfileLimitError
+from opentransit.search_cache import approx_bytes
 
 _TRIP_ID = re.compile(r"(\d{8})_(\d{2}:\d{2}(?::\d{2})?)_mot60day_(.+)\Z")
 _MOTIS_NAMESPACE = "mot60day_"
 _JERUSALEM = ZoneInfo("Asia/Jerusalem")
-# Complete trip details (calls, shape) for GET /v1/trips: few and large.
+
+
+class _SizedCache(OrderedDict):
+    """An LRU mapping that also carries the bytes charged for each of its entries.
+
+    The process has a fixed memory limit and both memos hold records whose size depends on
+    the trip (calls, shape), so a count of entries alone does not bound what they hold.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: dict[tuple[str, str], int] = {}
+        self.bytes = 0
+
+    def clear(self) -> None:
+        super().clear()
+        self.costs.clear()
+        self.bytes = 0
+
+
+# Complete trip details (calls, shape) for GET /v1/trips: few and large. A bus trip is about
+# 0.1 MiB and a long one with a detailed shape several times that, so the memo is bounded by
+# what its entries hold as well as by their number.
 _DETAIL_CACHE_SIZE = 128
-_detail_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+_DETAIL_CACHE_BYTES = 16 * 1024 * 1024
+# What one decoded shape position costs: a two-item list, two floats and its list slot.
+_SHAPE_POINT_BYTES = 128
+# Per call besides the call's own dict: its events in the reconciliation record, its
+# engine pickup type and its stop code.
+_DETAIL_CALL_EXTRA_BYTES = 1024
+# Per entry: the top-level dict, its scalar fields, the key and the LRU slots.
+_DETAIL_ENTRY_BYTES = 2048
+_detail_cache: _SizedCache = _SizedCache()
 # Verified board records for departures: many and small. Measured on the busiest stop's
 # trips (38 calls each at the median): about 1.7 KiB a record plus the stop IDs, which
 # are interned and shared, so the full memo is about 14 MiB. One request can use at most
-# 32 MiB of engine trips (about 1,300 of them), so its own trips always fit.
+# 32 MiB of engine trips (about 1,300 of them), so its own trips always fit. A record
+# grows with its calls (26 bytes each), so the memo is bounded by bytes as well: the
+# budget holds 8,192 records of the measured size and fewer of unusually long trips.
 _BOARD_CACHE_SIZE = 8192
+_BOARD_CACHE_BYTES = 20 * 1024 * 1024
+# Per record besides its fields: the key, the two LRU slots and the engine trip ID.
+_BOARD_ENTRY_BYTES = 320
 # Stop times are handled in runs of this many between yields to the event loop.
 _BOARD_RUN = 128
-_board_cache: OrderedDict[tuple[str, str], _BoardTrip] = OrderedDict()
+_board_cache: _SizedCache = _SizedCache()
 _cache_lock = threading.RLock()
 # Engine requests one departures request keeps in flight: the one whose turn it is and
 # the ones read ahead of it (see _ReadAhead).
@@ -212,9 +248,12 @@ _POLYLINE_ALPHABET = bytes(range(63, 127))
 _POLYLINE_PARTS = bytes.maketrans(_POLYLINE_ALPHABET, bytes(range(64)))
 # Shapes already found valid, by their exact text and precision. Trips of one line share a
 # shape (about a third of a busy stop's trips have a shape of their own), and validity
-# depends on nothing else. Bounded by the text kept: 4 MiB in all, 256 KiB for one shape.
+# depends on nothing else. Bounded by the text kept: 4 MiB in all, 256 KiB for one shape;
+# and by the number of shapes, since each costs about 200 bytes besides its text (a feed of
+# very short shapes would otherwise hold far more in overhead than in text).
 _SHAPE_MEMO_MAX_CHARS = 4 * 1024 * 1024
 _SHAPE_MEMO_MAX_SHAPE_CHARS = 256 * 1024
+_SHAPE_MEMO_MAX_SHAPES = 8192
 _valid_shapes: OrderedDict[tuple[str, int], None] = OrderedDict()
 _valid_shape_chars = [0]
 
@@ -235,7 +274,10 @@ def _remember_shape(key: tuple[str, int]) -> None:
             return
         _valid_shapes[key] = None
         _valid_shape_chars[0] += len(key[0])
-        while _valid_shape_chars[0] > _SHAPE_MEMO_MAX_CHARS:
+        while (
+            _valid_shape_chars[0] > _SHAPE_MEMO_MAX_CHARS
+            or len(_valid_shapes) > _SHAPE_MEMO_MAX_SHAPES
+        ):
             evicted, _ = _valid_shapes.popitem(last=False)
             _valid_shape_chars[0] -= len(evicted[0])
 
@@ -609,7 +651,7 @@ _TRIP_PARAMS = {
 }
 
 
-def _cache_get(cache: OrderedDict, key: tuple[str, str]):
+def _cache_get(cache: _SizedCache, key: tuple[str, str]):
     with _cache_lock:
         cached = cache.get(key)
         if cached is not None:
@@ -617,12 +659,50 @@ def _cache_get(cache: OrderedDict, key: tuple[str, str]):
         return cached
 
 
-def _cache_put(cache: OrderedDict, key: tuple[str, str], value, size: int) -> None:
+def _cache_put(
+    cache: _SizedCache, key: tuple[str, str], value, size: int, cost: int, max_bytes: int
+) -> None:
+    """Remember ``value``, then drop least recently used entries beyond either bound.
+
+    A value that alone exceeds the byte budget is not kept (it would evict everything
+    else and then itself); the caller already holds it, and the next request fetches it
+    again exactly as it was fetched now.
+    """
+    if cost > max_bytes:
+        return
     with _cache_lock:
+        cache.bytes += cost - cache.costs.get(key, 0)
+        cache.costs[key] = cost
         cache[key] = value
         cache.move_to_end(key)
-        while len(cache) > size:
-            cache.popitem(last=False)
+        while len(cache) > size or cache.bytes > max_bytes:
+            evicted, _ = cache.popitem(last=False)
+            cache.bytes -= cache.costs.pop(evicted)
+
+
+def _detail_bytes(trip: dict) -> int:
+    """Bytes a complete trip is charged in the detail memo: its calls and its shape."""
+    shape = trip.get("shape")
+    points = len(shape["coordinates"]) if shape else 0
+    calls = trip["calls"]
+    return (
+        _DETAIL_ENTRY_BYTES
+        + points * _SHAPE_POINT_BYTES
+        + approx_bytes(calls)
+        + len(calls) * _DETAIL_CALL_EXTRA_BYTES
+    )
+
+
+def _board_bytes(engine_id: str, trip: _BoardTrip) -> int:
+    """Bytes a board record is charged: the record and each field's own size.
+
+    The stop IDs are interned and shared by every trip calling there, so only the tuple
+    that points at them is counted.
+    """
+    size = _BOARD_ENTRY_BYTES + sys.getsizeof(engine_id) + sys.getsizeof(trip)
+    for field in trip:
+        size += sys.getsizeof(field)
+    return size
 
 
 async def trip_detail(snapshot, engine_id: str) -> dict | None:
@@ -658,7 +738,9 @@ async def trip_detail(snapshot, engine_id: str) -> dict | None:
     except ValueError, KeyError, TypeError, IndexError:
         raise TimetableFailure("ENGINE_INVALID_RESPONSE", 503) from None
     trip = _with_platforms(snapshot.reference, trip)
-    _cache_put(_detail_cache, key, trip, _DETAIL_CACHE_SIZE)
+    _cache_put(
+        _detail_cache, key, trip, _DETAIL_CACHE_SIZE, _detail_bytes(trip), _DETAIL_CACHE_BYTES
+    )
     return {**trip, "calls": [dict(call) for call in trip["calls"]]}
 
 
@@ -695,7 +777,14 @@ async def _load_board_trip(snapshot, engine_id: str) -> _LoadedTrip:
             raise TimetableFailure("ENGINE_INVALID_RESPONSE", 503) from None
     except Exception as exc:
         return _LoadedTrip(None, exc, size)
-    _cache_put(_board_cache, (snapshot.generation.id, engine_id), trip, _BOARD_CACHE_SIZE)
+    _cache_put(
+        _board_cache,
+        (snapshot.generation.id, engine_id),
+        trip,
+        _BOARD_CACHE_SIZE,
+        _board_bytes(engine_id, trip),
+        _BOARD_CACHE_BYTES,
+    )
     return _LoadedTrip(trip, None, size)
 
 

@@ -10,6 +10,7 @@ import gc
 import json
 import random
 import re
+import sys
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -496,6 +497,132 @@ def test_memoized_trips_are_bound_to_their_generation_and_evicted_in_use_order(m
     assert len(timetable._board_cache) == 2
     # Four of the six trips were evicted and are looked up again; the result is unchanged.
     assert len(small.trip_requests) == len(TRIPS) + 4
+
+
+def test_board_memo_is_bounded_by_the_bytes_its_records_hold(monkeypatch):
+    engine = Engine()
+    first = run_board(engine, [board()])[0]
+    costs = dict(timetable._board_cache.costs)
+    assert set(costs) == set(timetable._board_cache) and len(costs) == len(TRIPS)
+    assert timetable._board_cache.bytes == sum(costs.values())
+    for (_generation, engine_id), record in timetable._board_cache.items():
+        assert costs[("boards", engine_id)] == timetable._board_bytes(engine_id, record)
+        held = sys.getsizeof(record) + sum(sys.getsizeof(field) for field in record)
+        assert costs[("boards", engine_id)] >= held + sys.getsizeof(engine_id)
+    # Room for two records: the rest are looked up again and the board is unchanged.
+    timetable._board_cache.clear()
+    assert timetable._board_cache.bytes == 0 and not timetable._board_cache.costs
+    monkeypatch.setattr(timetable, "_BOARD_CACHE_BYTES", 2 * max(costs.values()))
+    small = Engine()
+    assert run_board(small, [board(), board()]) == [first, first]
+    assert 1 <= len(timetable._board_cache) <= 2
+    assert timetable._board_cache.bytes <= 2 * max(costs.values())
+    assert timetable._board_cache.bytes == sum(timetable._board_cache.costs.values())
+    assert len(small.trip_requests) >= len(TRIPS) + 4
+    # A record that alone exceeds the budget is not kept and evicts nothing.
+    kept = dict(timetable._board_cache)
+    monkeypatch.setattr(timetable, "_BOARD_CACHE_BYTES", 1)
+    again = Engine()
+    assert run_board(again, [board()]) == [first]
+    assert dict(timetable._board_cache) == kept
+
+
+def test_a_longer_trip_is_charged_more_in_both_memos():
+    def source(trip_id, count):
+        return SourceProfile(
+            trip_id,
+            "service",
+            tuple(
+                SourceCall(
+                    trip_id,
+                    "service",
+                    5 + ordinal,
+                    ordinal,
+                    f"s{ordinal}",
+                    t := 28_800 + 60 * ordinal,
+                    t,
+                    0,
+                    0,
+                )
+                for ordinal in range(count)
+            ),
+        )
+
+    records, details, trips = {}, {}, {}
+    for name, count in (("short", 5), ("long", 40)):
+        engine_id = f"20261001_08:00_mot60day_{name}"
+        body = body_for(source(name, count), engine_id, SERVICE_DATE)
+        records[name] = timetable._board_bytes(
+            engine_id, _hydrate(source(name, count), engine_id, body, detail=False)
+        )
+        trips[name] = hydrate_trip(source(name, count), engine_id, body)
+        details[name] = timetable._detail_bytes(trips[name])
+    assert records["long"] >= records["short"] + 25 * 35
+    assert details["long"] >= details["short"] + 35 * timetable._DETAIL_CALL_EXTRA_BYTES
+    trip = trips["short"]
+    shaped = {**trip, "shape": {"type": "LineString", "coordinates": [[34.8, 32.1]] * 1000}}
+    assert (
+        timetable._detail_bytes(shaped) - timetable._detail_bytes({**trip, "shape": None})
+        == 1000 * timetable._SHAPE_POINT_BYTES
+    )
+    # The charge for a position is what a decoded position holds.
+    assert timetable._SHAPE_POINT_BYTES >= sys.getsizeof([34.8, 32.1]) + 2 * sys.getsizeof(34.8) + 8
+
+
+def test_trip_detail_memo_is_bounded_by_bytes_and_answers_alike(monkeypatch):
+    def run(names, repeat=2):
+        engine = Engine()
+
+        async def go():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(engine), base_url="http://engine"
+            ) as client:
+                snapshot = Snapshot(Ref(SOURCES), client)
+                return [
+                    json.dumps(
+                        await trip_detail(snapshot, TRIPS[name]), sort_keys=True, default=str
+                    )
+                    for _ in range(repeat)
+                    for name in names
+                ]
+
+        return asyncio.run(go()), engine
+
+    names = list(TRIPS)
+    expected, unbounded = run(names)
+    assert unbounded.trip_requests == names, "the second round is answered from the memo"
+    cost = max(timetable._detail_cache.costs.values())
+    assert timetable._detail_cache.bytes == sum(timetable._detail_cache.costs.values())
+    for key, trip in timetable._detail_cache.items():
+        assert timetable._detail_cache.costs[key] == timetable._detail_bytes(trip)
+    # Room for two trips: the others are fetched again, and every answer is the same.
+    timetable._detail_cache.clear()
+    monkeypatch.setattr(timetable, "_DETAIL_CACHE_BYTES", 2 * cost)
+    answers, bounded = run(names)
+    assert answers == expected
+    assert len(bounded.trip_requests) > len(names)
+    assert 1 <= len(timetable._detail_cache) <= 2
+    assert timetable._detail_cache.bytes <= 2 * cost
+    # No room at all: nothing is kept, nothing changes.
+    timetable._detail_cache.clear()
+    monkeypatch.setattr(timetable, "_DETAIL_CACHE_BYTES", 1)
+    answers, nothing = run(names)
+    assert answers == expected and not timetable._detail_cache
+    assert nothing.trip_requests == names * 2
+
+
+def test_shape_memo_is_bounded_by_the_number_of_shapes_too(monkeypatch):
+    monkeypatch.setattr(timetable, "_SHAPE_MEMO_MAX_SHAPES", 5)
+    shapes = [encode_polyline([(10.0 + index * 0.001, 20.0), (10.5, 20.5)]) for index in range(12)]
+    for shape in shapes:
+        _require_valid_geometry({"points": shape})
+        assert len(timetable._valid_shapes) <= 5
+        assert timetable._valid_shape_chars[0] == sum(
+            len(key[0]) for key in timetable._valid_shapes
+        )
+    assert [key[0] for key in timetable._valid_shapes] == shapes[-5:]
+    for shape in shapes:  # evicted shapes are simply validated again
+        _require_valid_geometry({"points": shape})
 
 
 def test_a_memoized_trip_is_charged_to_the_byte_budget_like_a_fresh_one(monkeypatch):
